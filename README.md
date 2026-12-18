@@ -33,11 +33,10 @@ The server listens on `http://localhost:3000`.
 
 ## Complete End-to-End Hackathon Demo Journey
 
-1. Open **Create Identity** (`/register`) and click **Prefill Rahul Demo Profile** to register Rahul as a Borrower.
-2. Inspect Rahul's DID and signed Verifiable Credential in **Identity & Settings**.
-3. Open **Apply for Loan**, click **Prefill ₹30,000 Demo**, and submit to score the application with the Random Forest model and record `LOAN_APPLIED` + `AI_RISK_ASSESSED` blocks.
+1. Open **Create Identity** (`/register`) to register a fresh Borrower account (starts `INCOMPLETE`, zero prefilled personal data).
+2. Complete the 4-step **Profile Wizard**, **Digital Identity & Demo KYC** (Aadhaar/PAN demo validation, OCR document upload, WebAuthn passkey or 6-digit MFA PIN, and handwritten signature upload + explicit signer consent).
+3. Open **Apply for Loan**, upload employment-specific verification documents (validated via multimodal OCR), and submit to score the application with the Random Forest model and record `LOAN_APPLIED` + `AI_RISK_ASSESSED` blocks.
 4. Inspect the prediction, feature drivers, and 3×3 Confusion Matrix in **AI Risk Engine**.
-5. Sign in as Lender (**Meera Nair**), open **Approval & Review**, enter an approval reason, approve Rahul's loan, and click **Disburse via Smart Contract**.
-6. Open **IPFS Documents**, select Rahul's loan, and click **Generate & Pin Loan Agreement PDF** to inspect and retrieve the real CIDv1 PDF.
-7. Sign back in as Rahul, open **Loan Repayment**, and submit a **₹5,000** repayment (updates outstanding balance to ₹25,000 on the smart contract and ledger).
-8. Sign in as Auditor (**Arvind Kulkarni**), open **Blockchain Explorer**, click **Modify Test Record**, and click **Verify Blockchain** to demonstrate cryptographic tamper detection.
+5. Sign in as Lender (**Meera Nair**), open **Approval & Review**, inspect borrower documents and uploaded signature, approve the loan, click **Disburse via Smart Contract**, and click **Generate Signed Confirmation PDF** (embedding the borrower's actual uploaded signature and anchoring the CIDv1 PDF to IPFS).
+6. Sign back in as the Borrower, download the signed loan confirmation PDF, open **Loan Repayment**, and submit a repayment (updates outstanding balance on the smart contract and ledger).
+7. Sign in as Auditor (**Arvind Kulkarni**), open **Blockchain Explorer**, click **Modify Test Record**, and click **Verify Blockchain** to demonstrate cryptographic tamper detection.

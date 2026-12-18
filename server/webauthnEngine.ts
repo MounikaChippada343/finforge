@@ -17,29 +17,49 @@ interface EphemeralChallenge {
   challenge: string;
   purpose: 'login' | 'auth' | 'register';
   rpId: string;
-  origin: string;
+  origins: string[];
   expiresAt: string;
   userId?: string;
 }
 
 const discoverableLoginChallenges = new Map<string, EphemeralChallenge>();
 
-export function resolveWebAuthnContext(req: Request): { rpID: string; origin: string } {
+export function resolveWebAuthnContext(req: Request): { rpID: string; origin: string; expectedOrigins: string[] } {
   const rawForwardedHost = req.headers['x-forwarded-host'];
   const forwardedHost = Array.isArray(rawForwardedHost) ? rawForwardedHost[0] : rawForwardedHost;
   const hostHeader = (forwardedHost || req.headers.host || 'localhost:3000').split(',')[0].trim();
   const rpID = hostHeader.split(':')[0].toLowerCase() || 'localhost';
 
+  const candidates = new Set<string>();
   const headerOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
   if (headerOrigin.startsWith('http://') || headerOrigin.startsWith('https://')) {
-    return { rpID, origin: headerOrigin };
+    candidates.add(headerOrigin);
   }
 
   const rawProto = req.headers['x-forwarded-proto'];
   const proto = (Array.isArray(rawProto) ? rawProto[0] : rawProto || req.protocol || 'http')
     .split(',')[0]
     .trim();
-  return { rpID, origin: `${proto}://${hostHeader}` };
+  const derivedOrigin = `${proto}://${hostHeader}`;
+  candidates.add(derivedOrigin);
+
+  if (process.env.APP_URL) {
+    try {
+      const appUrl = new URL(process.env.APP_URL);
+      if (appUrl.hostname.toLowerCase() === rpID) {
+        candidates.add(appUrl.origin);
+      }
+    } catch {
+      // ignore invalid APP_URL
+    }
+  }
+
+  const expectedOrigins = Array.from(candidates);
+  const origin = headerOrigin && (headerOrigin.startsWith('http://') || headerOrigin.startsWith('https://'))
+    ? headerOrigin
+    : derivedOrigin;
+
+  return { rpID, origin, expectedOrigins };
 }
 
 function purgeExpiredChallenges() {
@@ -54,7 +74,7 @@ function purgeExpiredChallenges() {
 
 export async function createRegistrationChallenge(req: Request, user: { id: string; email: string; fullName: string }) {
   purgeExpiredChallenges();
-  const { rpID, origin } = resolveWebAuthnContext(req);
+  const { rpID, origin, expectedOrigins } = resolveWebAuthnContext(req);
 
   const existingCreds = db
     .prepare('SELECT id, transports_json FROM webauthn_credentials WHERE user_id = ? AND revoked = 0')
@@ -85,9 +105,19 @@ export async function createRegistrationChallenge(req: Request, user: { id: stri
   db.prepare(
     `INSERT INTO webauthn_challenges (id, user_id, challenge, purpose, rp_id, origin, expires_at, used)
      VALUES (?, ?, ?, 'register', ?, ?, ?, 0)`
-  ).run(challengeId, user.id, options.challenge, rpID, origin, expiresAt);
+  ).run(challengeId, user.id, options.challenge, rpID, JSON.stringify(expectedOrigins), expiresAt);
 
   return { options, challengeId, rpID, origin };
+}
+
+function parseExpectedOrigins(rawOriginField: string): string | string[] {
+  try {
+    const parsed = JSON.parse(rawOriginField);
+    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+  } catch {
+    // Plain origin string fallback
+  }
+  return rawOriginField;
 }
 
 export async function completeRegistrationVerification(params: {
@@ -134,7 +164,7 @@ export async function completeRegistrationVerification(params: {
     verification = await verifyRegistrationResponse({
       response: params.response,
       expectedChallenge: challengeRow.challenge,
-      expectedOrigin: challengeRow.origin,
+      expectedOrigin: parseExpectedOrigins(challengeRow.origin),
       expectedRPID: challengeRow.rp_id,
       requireUserVerification: false,
     });
@@ -159,37 +189,62 @@ export async function completeRegistrationVerification(params: {
   const { credential, aaguid, fmt, userVerified, credentialDeviceType } = verification.registrationInfo;
   const publicKeyB64 = Buffer.from(credential.publicKey).toString('base64url');
   const transportsJson = JSON.stringify(credential.transports || []);
+  const verificationMode = userVerified ? 'Biometric / Device PIN (UV)' : 'Presence Verified';
   const label = (params.deviceLabel || `FIDO2 Passkey (${credentialDeviceType})`).trim().slice(0, 100);
+  const deviceStatusText = `${label} · ${verificationMode} (${fmt})`;
 
   const existingCred = db.prepare('SELECT id FROM webauthn_credentials WHERE id = ?').get(credential.id);
   if (existingCred) {
     db.prepare(
       `UPDATE webauthn_credentials
-       SET user_id = ?, public_key_b64 = ?, counter = ?, transports_json = ?, device_label = ?, rp_id = ?, aaguid = ?, revoked = 0
+       SET user_id = ?, public_key_b64 = ?, counter = ?, transports_json = ?, device_label = ?, rp_id = ?, aaguid = ?, user_verified = ?, device_type = ?, revoked = 0
        WHERE id = ?`
-    ).run(params.user.id, publicKeyB64, credential.counter, transportsJson, label, challengeRow.rp_id, aaguid, credential.id);
+    ).run(
+      params.user.id,
+      publicKeyB64,
+      credential.counter,
+      transportsJson,
+      label,
+      challengeRow.rp_id,
+      aaguid,
+      userVerified ? 1 : 0,
+      credentialDeviceType,
+      credential.id
+    );
   } else {
     db.prepare(
       `INSERT INTO webauthn_credentials (
-        id, user_id, public_key_b64, counter, transports_json, device_label, rp_id, aaguid, created_at, last_used_at, revoked
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0)`
-    ).run(credential.id, params.user.id, publicKeyB64, credential.counter, transportsJson, label, challengeRow.rp_id, aaguid, nowIso);
+        id, user_id, public_key_b64, counter, transports_json, device_label, rp_id, aaguid, user_verified, device_type, created_at, last_used_at, revoked
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0)`
+    ).run(
+      credential.id,
+      params.user.id,
+      publicKeyB64,
+      credential.counter,
+      transportsJson,
+      label,
+      challengeRow.rp_id,
+      aaguid,
+      userVerified ? 1 : 0,
+      credentialDeviceType,
+      nowIso
+    );
   }
 
-  // Update KYC/user biometric flags (stores only credential ID & status, NEVER raw biometric data)
+  // Update KYC/user biometric flags (stores only credential ID & public key, NEVER raw biometric data)
   const existingKyc = db.prepare('SELECT user_id FROM identity_verifications WHERE user_id = ?').get(params.user.id);
   if (existingKyc) {
     db.prepare(
       `UPDATE identity_verifications
        SET biometric_enabled = 1, biometric_credential_id = ?, biometric_device_status = ?, updated_at = ?
        WHERE user_id = ?`
-    ).run(credential.id, `${label} (${fmt})`, nowIso, params.user.id);
+    ).run(credential.id, deviceStatusText, nowIso, params.user.id);
   } else {
     db.prepare(
       `INSERT INTO identity_verifications (
         user_id, identity_status, biometric_enabled, biometric_credential_id, biometric_device_status, updated_at
       ) VALUES (?, 'Not Started', 1, ?, ?, ?)`
-    ).run(params.user.id, credential.id, `${label} (${fmt})`, nowIso);
+    ).run(params.user.id, credential.id, deviceStatusText, nowIso);
   }
 
   db.prepare(`UPDATE users SET biometric_status = 'Enabled', updated_at = ? WHERE id = ?`).run(nowIso, params.user.id);
@@ -198,12 +253,14 @@ export async function completeRegistrationVerification(params: {
     userId: params.user.id,
     credentialId: credential.id,
     eventType: 'PASSKEY_REGISTERED',
-    details: `FIDO2 WebAuthn public-key credential enrolled (fmt=${fmt}, uv=${userVerified}, device=${label}).`,
+    details: `FIDO2 WebAuthn public-key credential enrolled (fmt=${fmt}, uv=${userVerified}, type=${credentialDeviceType}, device=${label}).`,
   });
-  recordLoginActivity(params.user.id, 'WebAuthn Passkey Enrollment', label, 'Success');
+  recordLoginActivity(params.user.id, 'WebAuthn Passkey Enrollment', deviceStatusText, 'Success');
 
   return {
     verified: true,
+    userVerified,
+    verificationMode,
     credential: {
       id: credential.id,
       deviceLabel: label,
@@ -212,6 +269,7 @@ export async function completeRegistrationVerification(params: {
       transports: credential.transports || [],
       counter: credential.counter,
       userVerified,
+      deviceType: credentialDeviceType,
       createdAt: nowIso,
     },
   };
@@ -224,7 +282,7 @@ export async function createAuthenticationChallenge(params: {
   purpose: 'auth' | 'login';
 }) {
   purgeExpiredChallenges();
-  const { rpID, origin } = resolveWebAuthnContext(params.req);
+  const { rpID, origin, expectedOrigins } = resolveWebAuthnContext(params.req);
 
   let targetUserId = params.userId;
   if (!targetUserId && params.email) {
@@ -265,13 +323,13 @@ export async function createAuthenticationChallenge(params: {
     db.prepare(
       `INSERT INTO webauthn_challenges (id, user_id, challenge, purpose, rp_id, origin, expires_at, used)
        VALUES (?, ?, ?, ?, ?, ?, ?, 0)`
-    ).run(challengeId, targetUserId, options.challenge, params.purpose, rpID, origin, expiresAt);
+    ).run(challengeId, targetUserId, options.challenge, params.purpose, rpID, JSON.stringify(expectedOrigins), expiresAt);
   } else {
     discoverableLoginChallenges.set(challengeId, {
       challenge: options.challenge,
       purpose: params.purpose,
       rpId: rpID,
-      origin,
+      origins: expectedOrigins,
       expiresAt,
     });
   }
@@ -313,7 +371,7 @@ export async function completeAuthenticationVerification(params: {
   }
 
   let expectedChallenge: string | null = null;
-  let expectedOrigin: string | null = null;
+  let expectedOrigin: string | string[] | null = null;
   let expectedRPID: string | null = null;
 
   if (params.challengeId && discoverableLoginChallenges.has(params.challengeId)) {
@@ -321,7 +379,7 @@ export async function completeAuthenticationVerification(params: {
     discoverableLoginChallenges.delete(params.challengeId);
     if (ch.expiresAt >= nowIso) {
       expectedChallenge = ch.challenge;
-      expectedOrigin = ch.origin;
+      expectedOrigin = ch.origins;
       expectedRPID = ch.rpId;
     }
   } else {
@@ -343,7 +401,7 @@ export async function completeAuthenticationVerification(params: {
     if (chRow) {
       db.prepare('UPDATE webauthn_challenges SET used = 1 WHERE id = ?').run(chRow.id);
       expectedChallenge = chRow.challenge;
-      expectedOrigin = chRow.origin;
+      expectedOrigin = parseExpectedOrigins(chRow.origin);
       expectedRPID = chRow.rp_id;
     }
   }
@@ -403,8 +461,11 @@ export async function completeAuthenticationVerification(params: {
   }
 
   const { newCounter, userVerified } = verification.authenticationInfo;
-  db.prepare('UPDATE webauthn_credentials SET counter = ?, last_used_at = ? WHERE id = ?').run(
+  const verificationMode = userVerified ? 'Biometric / Device PIN (UV)' : 'Presence Verified';
+
+  db.prepare('UPDATE webauthn_credentials SET counter = ?, user_verified = ?, last_used_at = ? WHERE id = ?').run(
     newCounter,
+    userVerified ? 1 : 0,
     nowIso,
     credRow.id
   );
@@ -413,7 +474,7 @@ export async function completeAuthenticationVerification(params: {
     userId: credRow.user_id,
     credentialId: credRow.id,
     eventType: 'AUTH_VERIFIED',
-    details: `FIDO2 assertion verified (counter=${newCounter}, uv=${userVerified}, rpId=${expectedRPID}).`,
+    details: `FIDO2 assertion verified (counter=${newCounter}, uv=${userVerified}, mode=${verificationMode}, rpId=${expectedRPID}).`,
   });
   recordLoginActivity(
     credRow.user_id,
@@ -428,6 +489,7 @@ export async function completeAuthenticationVerification(params: {
     credentialId: credRow.id as string,
     newCounter,
     userVerified,
+    verificationMode,
     verifiedAt: nowIso,
   };
 }
@@ -435,7 +497,7 @@ export async function completeAuthenticationVerification(params: {
 export function listUserPasskeys(userId: string) {
   const rows = db
     .prepare(
-      `SELECT id, device_label, rp_id, aaguid, transports_json, counter, created_at, last_used_at, revoked
+      `SELECT id, device_label, rp_id, aaguid, transports_json, counter, user_verified, device_type, created_at, last_used_at, revoked
        FROM webauthn_credentials WHERE user_id = ? ORDER BY created_at DESC`
     )
     .all(userId) as any[];
@@ -447,6 +509,8 @@ export function listUserPasskeys(userId: string) {
     aaguid: r.aaguid,
     transports: JSON.parse(r.transports_json || '[]'),
     counter: r.counter,
+    userVerified: Boolean(r.user_verified),
+    deviceType: r.device_type || '',
     createdAt: r.created_at,
     lastUsedAt: r.last_used_at,
     revoked: Boolean(r.revoked),

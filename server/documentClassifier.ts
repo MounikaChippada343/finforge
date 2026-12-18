@@ -1,3 +1,4 @@
+import zlib from 'node:zlib';
 import { GoogleGenAI } from '@google/genai';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 
@@ -44,6 +45,36 @@ function parsePngDimensions(buffer: Buffer): { width: number; height: number } |
   return { width, height };
 }
 
+function isBlankSolidPng(buffer: Buffer): boolean {
+  try {
+    const idatChunks: Buffer[] = [];
+    let offset = 8;
+    while (offset + 8 <= buffer.length) {
+      const length = buffer.readUInt32BE(offset);
+      const type = buffer.subarray(offset + 4, offset + 8).toString('ascii');
+      if (offset + 12 + length > buffer.length) break;
+      if (type === 'IDAT') {
+        idatChunks.push(buffer.subarray(offset + 8, offset + 8 + length));
+      }
+      offset += 12 + length;
+      if (type === 'IEND') break;
+    }
+    if (idatChunks.length === 0) return true;
+    const raw = zlib.inflateSync(Buffer.concat(idatChunks), { maxOutputLength: 2 * 1024 * 1024 });
+    if (raw.length < 16) return true;
+    // Sample up to 4000 payload bytes (skipping row filter bytes probabilistically) to detect uniform/solid blank images
+    const distinct = new Set<number>();
+    const step = Math.max(1, Math.floor(raw.length / 4000));
+    for (let i = 1; i < raw.length; i += step) {
+      distinct.add(raw[i]);
+      if (distinct.size > 4) return false;
+    }
+    return distinct.size <= 3;
+  } catch {
+    return false;
+  }
+}
+
 function parseJpegDimensions(buffer: Buffer): { width: number; height: number } | null {
   if (buffer.length < 4 || buffer[0] !== 0xff || buffer[1] !== 0xd8) return null;
   let offset = 2;
@@ -74,6 +105,7 @@ async function extractPdfTextSignals(buffer: Buffer): Promise<{
   readable: boolean;
   pageCount: number;
   extractedText: string;
+  hasVisualOperators: boolean;
   error?: string;
 }> {
   try {
@@ -85,11 +117,12 @@ async function extractPdfTextSignals(buffer: Buffer): Promise<{
     const pdfDoc = await loadingTask.promise;
     const pageCount = pdfDoc.numPages;
     if (!pageCount || pageCount < 1) {
-      return { readable: false, pageCount: 0, extractedText: '', error: 'PDF contains zero pages.' };
+      return { readable: false, pageCount: 0, extractedText: '', hasVisualOperators: false, error: 'PDF contains zero pages.' };
     }
 
     const maxPages = Math.min(pageCount, 4);
     const chunks: string[] = [];
+    let hasVisualOperators = false;
     for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
       const page = await pdfDoc.getPage(pageNum);
       const textContent = await page.getTextContent();
@@ -99,15 +132,20 @@ async function extractPdfTextSignals(buffer: Buffer): Promise<{
         .replace(/\s+/g, ' ')
         .trim();
       if (pageText) chunks.push(pageText);
+      const opList = await page.getOperatorList().catch(() => null);
+      if (opList && Array.isArray(opList.fnArray) && opList.fnArray.length > 4) {
+        hasVisualOperators = true;
+      }
     }
 
     const extractedText = chunks.join('\n').trim();
-    return { readable: true, pageCount, extractedText };
+    return { readable: true, pageCount, extractedText, hasVisualOperators };
   } catch (err: any) {
     return {
       readable: false,
       pageCount: 0,
       extractedText: '',
+      hasVisualOperators: false,
       error: err?.message || 'Unable to parse PDF structure.',
     };
   }
@@ -159,6 +197,19 @@ export async function classifyUploadedDocument(params: {
         analysisSummary: 'PDF decoding failed.',
       };
     }
+    if (pdfSig.extractedText.length === 0 && !pdfSig.hasVisualOperators) {
+      return {
+        classificationResult: 'UNREADABLE',
+        status: 'Rejected',
+        requiredCategory: params.requiredCategory,
+        detectedCategory: 'Blank or Unreadable Document',
+        aiConfidence: 0.97,
+        ocrStatus: 'Blank PDF Detected',
+        ocrTextPreview: '',
+        rejectionReason: 'Uploaded PDF appears completely blank with no extractable text or visual document graphics.',
+        analysisSummary: 'Blank PDF rejected prior to OCR.',
+      };
+    }
     pageCount = pdfSig.pageCount;
     ocrTextPreview = pdfSig.extractedText.slice(0, 1200);
     ocrStatus = pdfSig.extractedText.length >= 20 ? 'PDF Text + Vision OCR' : 'Scanned/Image PDF (AI Vision OCR)';
@@ -176,6 +227,19 @@ export async function classifyUploadedDocument(params: {
         ocrTextPreview: '',
         rejectionReason: `Image resolution (${dims.width}x${dims.height}px) is too low or blank to verify document fields.`,
         analysisSummary: 'Image rejected prior to OCR due to insufficient dimensions.',
+      };
+    }
+    if (normalizedMime === 'image/png' && isBlankSolidPng(params.buffer)) {
+      return {
+        classificationResult: 'UNREADABLE',
+        status: 'Rejected',
+        requiredCategory: params.requiredCategory,
+        detectedCategory: 'Blank or Unreadable Document',
+        aiConfidence: 0.98,
+        ocrStatus: 'Blank Image Detected',
+        ocrTextPreview: '',
+        rejectionReason: 'Uploaded PNG image is blank or uniform solid color with no readable document content.',
+        analysisSummary: 'Uniform solid PNG rejected prior to OCR.',
       };
     }
     ocrStatus = 'AI Multimodal Vision OCR';

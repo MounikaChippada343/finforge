@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   CheckCircle2,
   ExternalLink,
@@ -6,6 +6,7 @@ import {
   Fingerprint,
   History,
   KeyRound,
+  RefreshCw,
   Save,
   Settings,
   ShieldAlert,
@@ -42,13 +43,42 @@ export function AdminDashboardPage() {
     recentTimeline: LedgerBlock[];
   } | null>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+
+  const loadOverview = useCallback(
+    async (silent = true) => {
+      if (!silent) setRefreshing(true);
+      try {
+        const res = await apiFetch<any>('/api/admin/overview');
+        setData(res);
+      } catch (err: any) {
+        if (!silent) notify('error', err.message);
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [apiFetch, notify]
+  );
 
   useEffect(() => {
-    apiFetch('/api/admin/overview')
-      .then((res) => setData(res))
-      .catch((err: any) => notify('error', err.message))
-      .finally(() => setLoading(false));
-  }, [apiFetch, notify]);
+    void loadOverview(false);
+    const intervalId = window.setInterval(() => {
+      void loadOverview(true);
+    }, 8000);
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void loadOverview(true);
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [loadOverview]);
 
   if (loading || !data) {
     return <div className="h-72 bg-white border border-slate-200 rounded-xl animate-pulse" />;
@@ -64,14 +94,25 @@ export function AdminDashboardPage() {
             IPFS anchors.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => navigate('blockchain')}
-          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#0A1628] hover:bg-slate-800 text-white text-sm font-semibold whitespace-nowrap shrink-0"
-        >
-          <ShieldCheck className="w-4 h-4" />
-          <span>Open Tamper Verifier</span>
-        </button>
+        <div className="flex items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            disabled={refreshing}
+            onClick={() => void loadOverview(false)}
+            className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold whitespace-nowrap"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+            <span>{refreshing ? 'Syncing...' : 'Refresh'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate('blockchain')}
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#0A1628] hover:bg-slate-800 text-white text-sm font-semibold whitespace-nowrap"
+          >
+            <ShieldCheck className="w-4 h-4" />
+            <span>Open Tamper Verifier</span>
+          </button>
+        </div>
       </div>
 
       {/* KPI Strip */}

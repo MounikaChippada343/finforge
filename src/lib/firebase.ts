@@ -120,7 +120,7 @@ export async function syncUserAccountToFirestore(params: {
   uid: string;
   fullName: string;
   email: string;
-  role: 'borrower' | 'lender' | 'admin';
+  role: 'borrower' | 'lender' | 'admin' | 'auditor';
   did: string;
   walletAddress: string;
   profileStatus: 'INCOMPLETE' | 'COMPLETED';
@@ -143,7 +143,7 @@ export async function syncUserAccountToFirestore(params: {
         uid: params.uid,
         fullName: params.fullName,
         email: params.email,
-        role: params.role === 'admin' ? 'borrower' : params.role,
+        role: params.role === 'admin' || params.role === 'auditor' ? 'borrower' : params.role,
         did: params.did,
         walletAddress: params.walletAddress,
         profileStatus: params.profileStatus,

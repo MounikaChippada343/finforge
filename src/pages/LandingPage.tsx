@@ -45,7 +45,7 @@ export function LandingPage() {
             </a>
             <button
               type="button"
-              onClick={() => navigate(user ? defaultRouteForRole(user.role) : 'login')}
+              onClick={() => navigate(user ? defaultRouteForRole(user.role, user.profileStatus) : 'login')}
               className="hover:text-[#0A1628] transition-colors whitespace-nowrap shrink-0"
             >
               {user ? 'Open Workspace' : 'Sign In'}
@@ -55,7 +55,7 @@ export function LandingPage() {
           <div className="shrink-0">
             <button
               type="button"
-              onClick={() => navigate(user ? defaultRouteForRole(user.role) : 'register')}
+              onClick={() => navigate(user ? defaultRouteForRole(user.role, user.profileStatus) : 'register')}
               className="px-4 py-2 rounded-lg bg-[#0A1628] hover:bg-blue-700 text-white text-sm font-semibold transition-colors whitespace-nowrap shrink-0"
             >
               {user ? 'Go to Dashboard' : 'Create Identity'}
@@ -282,7 +282,7 @@ export function LandingPage() {
               <span>Ready to test the full loan lifecycle?</span>
             </div>
             <h3 className="font-display text-2xl font-bold mt-3">
-              Run the 19-step Rahul borrowing & audit demo.
+              Run the end-to-end borrowing &amp; audit demo.
             </h3>
             <p className="mt-2 text-sm text-slate-300 leading-relaxed">
               Register a fresh borrower account or sign in instantly with seeded Institutional Lender and Compliance

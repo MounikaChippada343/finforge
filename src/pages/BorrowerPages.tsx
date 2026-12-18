@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
   Bell,
+  Calendar,
   CheckCircle2,
   CreditCard,
   Download,
@@ -10,9 +11,15 @@ import {
   FileCheck2,
   FileText,
   Lock,
+  Mail,
+  MessageSquare,
+  Pencil,
+  Receipt,
+  RefreshCw,
   ShieldCheck,
   Upload,
   UserCheck,
+  X,
 } from 'lucide-react';
 import {
   Bar,
@@ -26,48 +33,147 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { syncLoanApplicationToFirestore, syncLoanDocumentToFirestore, syncRepaymentToFirestore } from '../lib/firebase';
 import {
+  ChannelDispatchResult,
   DetailedUserProfile,
   DocumentRequirementItem,
   LoanRecord,
+  NotificationProviderStatus,
   NotificationRecord,
+  PaymentReceiptRecord,
   RepaymentRecord,
+  RepaymentScheduleRecord,
   StoredDocumentRecord,
 } from '../types';
 import { StatusCards } from '../components/StatusCards';
 import { formatINR, LoanStatusLabel, RiskCategoryLabel } from '../components/StatusText';
 
 export function BorrowerDashboardPage() {
-  const { user, token, navigate, apiFetch, notify } = useAuth();
+  const { user, token, navigate, apiFetch, refreshUser, notify } = useAuth();
   const [loans, setLoans] = useState<LoanRecord[]>([]);
   const [repayments, setRepayments] = useState<RepaymentRecord[]>([]);
+  const [schedules, setSchedules] = useState<RepaymentScheduleRecord[]>([]);
+  const [receipts, setReceipts] = useState<PaymentReceiptRecord[]>([]);
+  const [providerStatus, setProviderStatus] = useState<NotificationProviderStatus | null>(null);
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
+  const [documents, setDocuments] = useState<StoredDocumentRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
 
-  useEffect(() => {
-    let active = true;
-    async function load() {
+  // Pay Now modal state
+  const [payModalLoan, setPayModalLoan] = useState<LoanRecord | null>(null);
+  const [payModalSchedule, setPayModalSchedule] = useState<RepaymentScheduleRecord | null>(null);
+  const [payAmount, setPayAmount] = useState('');
+  const [payMethod, setPayMethod] = useState('Simulated UPI / FinTrust Wallet');
+  const [simulatePayFailure, setSimulatePayFailure] = useState(false);
+  const [submittingPay, setSubmittingPay] = useState(false);
+  const [payResult, setPayResult] = useState<{
+    status: 'SUCCESS' | 'FAILED';
+    message: string;
+    receipt?: PaymentReceiptRecord | null;
+    deliveries?: ChannelDispatchResult[];
+    repaymentId?: string;
+  } | null>(null);
+  const [sendingReceiptId, setSendingReceiptId] = useState<string | null>(null);
+  const [receiptPreview, setReceiptPreview] = useState<{ url: string; name: string } | null>(null);
+
+  // Pending loan edit state
+  const [editingLoan, setEditingLoan] = useState<LoanRecord | null>(null);
+  const [editPurpose, setEditPurpose] = useState('');
+  const [editAmount, setEditAmount] = useState('');
+  const [editTenure, setEditTenure] = useState('12');
+  const [editDebt, setEditDebt] = useState('0');
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  const loadDashboard = useCallback(
+    async (silent = true) => {
+      if (!silent) setRefreshing(true);
       try {
         const [loanRes, repRes, profRes] = await Promise.all([
           apiFetch<{ loans: LoanRecord[] }>('/api/loans'),
           apiFetch<{ repayments: RepaymentRecord[] }>('/api/repayments'),
-          apiFetch<{ notifications: NotificationRecord[] }>('/api/profile'),
+          apiFetch<{
+            notifications: NotificationRecord[];
+            documents: StoredDocumentRecord[];
+            repaymentSchedules?: RepaymentScheduleRecord[];
+            paymentReceipts?: PaymentReceiptRecord[];
+            providerStatus?: NotificationProviderStatus;
+          }>('/api/profile'),
         ]);
-        if (active) {
-          setLoans(loanRes.loans);
-          setRepayments(repRes.repayments);
-          setNotifications(profRes.notifications || []);
+        setLoans(loanRes.loans);
+        setRepayments(repRes.repayments);
+        setNotifications(profRes.notifications || []);
+        setDocuments(profRes.documents || []);
+        setSchedules(profRes.repaymentSchedules || []);
+        setReceipts(profRes.paymentReceipts || []);
+        if (profRes.providerStatus) setProviderStatus(profRes.providerStatus);
+        if (!silent) {
+          await refreshUser();
         }
       } catch (err: any) {
-        notify('error', err.message || 'Failed to load borrower dashboard.');
+        if (!silent) {
+          notify('error', err.message || 'Failed to load borrower dashboard.');
+        }
       } finally {
-        if (active) setLoading(false);
+        setLoading(false);
+        setRefreshing(false);
       }
-    }
-    load();
-    return () => {
-      active = false;
+    },
+    [apiFetch, notify, refreshUser]
+  );
+
+  useEffect(() => {
+    void loadDashboard(false);
+    const intervalId = window.setInterval(() => {
+      void loadDashboard(true);
+    }, 8000);
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void loadDashboard(true);
+      }
     };
-  }, [apiFetch, notify]);
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [loadDashboard]);
+
+  function startEditingLoan(loan: LoanRecord) {
+    setEditingLoan(loan);
+    setEditPurpose(loan.purpose);
+    setEditAmount(String(loan.requestedAmount));
+    setEditTenure(String(loan.loanTenureMonths));
+    setEditDebt(String(loan.existingMonthlyDebt));
+  }
+
+  async function handleSaveLoanEdit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingLoan) return;
+    setSavingEdit(true);
+    try {
+      const res = await apiFetch<{ loan: LoanRecord }>(`/api/loans/${editingLoan.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          purpose: editPurpose.trim(),
+          requestedAmount: Number(editAmount),
+          loanTenureMonths: Number(editTenure),
+          existingMonthlyDebt: Number(editDebt),
+        }),
+      });
+      setEditingLoan(null);
+      await loadDashboard(true);
+      notify(
+        'success',
+        `Updated Pending loan ${res.loan.id}. Re-scored AI risk: ${res.loan.riskCategory} and synced to lender queue.`
+      );
+    } catch (err: any) {
+      notify('error', err.message || 'Failed to update loan application.');
+    } finally {
+      setSavingEdit(false);
+    }
+  }
 
   async function markNotificationRead(id: string) {
     try {
@@ -99,13 +205,169 @@ export function BorrowerDashboardPage() {
     }
   }
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (receiptPreview) setReceiptPreview(null);
+      else if (payModalLoan) setPayModalLoan(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [receiptPreview, payModalLoan]);
+
+  useEffect(() => {
+    return () => {
+      if (receiptPreview?.url) URL.revokeObjectURL(receiptPreview.url);
+    };
+  }, [receiptPreview]);
+
+  function openPayNowModal(loan: LoanRecord, schedule?: RepaymentScheduleRecord | null) {
+    const nextSch =
+      schedule ||
+      schedules.find((s) => s.loan_id === loan.id && s.status !== 'Paid' && s.status !== 'Cancelled') ||
+      null;
+    const defaultAmt = nextSch
+      ? Math.min(Math.round(nextSch.amount), Math.round(loan.outstandingBalance))
+      : Math.min(Math.round(loan.riskPrediction?.proposedEmi || 5000), Math.round(loan.outstandingBalance));
+    setPayModalLoan(loan);
+    setPayModalSchedule(nextSch);
+    setPayAmount(String(Math.max(1, defaultAmt)));
+    setPayMethod('Simulated UPI / FinTrust Wallet');
+    setSimulatePayFailure(false);
+    setPayResult(null);
+  }
+
+  async function handleConfirmPayNow(e: React.FormEvent) {
+    e.preventDefault();
+    if (!payModalLoan || !user) return;
+    const amountNum = Math.round(Number(payAmount));
+    if (!Number.isFinite(amountNum) || amountNum <= 0) {
+      notify('error', 'Please enter a valid positive repayment amount.');
+      return;
+    }
+    setSubmittingPay(true);
+    try {
+      const res = await apiFetch<{
+        loan: LoanRecord;
+        repayment: RepaymentRecord;
+        receipt?: PaymentReceiptRecord;
+        deliveries?: ChannelDispatchResult[];
+      }>(`/api/loans/${encodeURIComponent(payModalLoan.id)}/repay`, {
+        method: 'POST',
+        body: JSON.stringify({
+          amount: amountNum,
+          paymentMethod: payMethod,
+          scheduleId: payModalSchedule?.id || null,
+          idempotencyKey: `borrower-${payModalLoan.id}-${Date.now()}`,
+          simulateFailure: simulatePayFailure,
+        }),
+      });
+
+      void syncRepaymentToFirestore({
+        id: res.repayment.id,
+        loanId: payModalLoan.id,
+        borrowerId: user.id,
+        amount: res.repayment.amount,
+        remainingBalance: res.repayment.remaining_balance,
+        contractTxHash: res.repayment.contract_tx_hash,
+        createdAt: res.repayment.created_at,
+      });
+
+      setPayModalLoan(res.loan);
+      setPayResult({
+        status: 'SUCCESS',
+        message: `Payment of ${formatINR(amountNum)} succeeded! Remaining balance: ${formatINR(res.loan.outstandingBalance)}.`,
+        receipt: res.receipt || null,
+        deliveries: res.deliveries || [],
+        repaymentId: res.repayment.id,
+      });
+      notify('success', `Payment confirmed (${res.receipt?.receipt_number || res.repayment.id}).`);
+      await loadDashboard(true);
+    } catch (err: any) {
+      setPayResult({
+        status: 'FAILED',
+        message: err.message || 'Payment failed or was reverted by smart contract.',
+        receipt: null,
+      });
+      notify('error', err.message || 'Payment failed.');
+      await loadDashboard(true);
+    } finally {
+      setSubmittingPay(false);
+    }
+  }
+
+  async function viewReceiptPdf(receiptKey: string, filename: string) {
+    try {
+      const headers: HeadersInit = token ? { Authorization: `Bearer ${token}` } : {};
+      const res = await fetch(`/api/receipts/${encodeURIComponent(receiptKey)}/pdf`, {
+        headers,
+        credentials: 'include',
+      });
+      if (!res.ok) throw new Error('Unable to load receipt PDF.');
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      setReceiptPreview({ url: objUrl, name: filename });
+    } catch (err: any) {
+      notify('error', err.message || 'Failed to preview receipt PDF.');
+    }
+  }
+
+  async function downloadReceiptPdf(receiptKey: string, filename: string) {
+    try {
+      const headers: HeadersInit = token ? { Authorization: `Bearer ${token}` } : {};
+      const res = await fetch(`/api/receipts/${encodeURIComponent(receiptKey)}/pdf?download=1`, {
+        headers,
+        credentials: 'include',
+      });
+      if (!res.ok) throw new Error('Unable to download receipt PDF.');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+    } catch (err: any) {
+      notify('error', err.message || 'Failed to download receipt PDF.');
+    }
+  }
+
+  async function sendReceiptToChannel(receiptKey: string, channel: 'email' | 'sms') {
+    setSendingReceiptId(`${receiptKey}-${channel}`);
+    try {
+      const res = await apiFetch<{ deliveries: ChannelDispatchResult[] }>(
+        `/api/receipts/${encodeURIComponent(receiptKey)}/send`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ channel }),
+        }
+      );
+      const entry = res.deliveries[0];
+      if (entry?.status === 'SENT') {
+        notify('success', `Receipt sent via ${entry.channel} to ${entry.recipient}.`);
+      } else {
+        notify('info', `${entry?.channel || channel.toUpperCase()} status: ${entry?.status} — ${entry?.errorMessage || ''}`);
+      }
+    } catch (err: any) {
+      notify('error', err.message || `Failed to send receipt via ${channel.toUpperCase()}.`);
+    } finally {
+      setSendingReceiptId(null);
+    }
+  }
+
   const primaryLoan = loans[0] || null;
+  const activeDisbursedLoan = loans.find((l) => l.status === 'Disbursed' && l.outstandingBalance > 0) || null;
+  const nextOpenSchedule =
+    schedules.find((s) => s.status !== 'Paid' && s.status !== 'Cancelled') || null;
   const totalLoanAmount = loans.reduce((sum, l) => sum + l.requestedAmount, 0);
   const totalOutstanding = loans
     .filter((l) => l.status === 'Disbursed' || l.status === 'Approved')
     .reduce((sum, l) => sum + l.outstandingBalance, 0);
   const upcomingEmi =
-    loans.find((l) => l.status === 'Disbursed')?.riskPrediction?.proposedEmi ||
+    nextOpenSchedule?.amount ||
+    activeDisbursedLoan?.riskPrediction?.proposedEmi ||
     primaryLoan?.riskPrediction?.proposedEmi ||
     0;
 
@@ -141,6 +403,15 @@ export function BorrowerDashboardPage() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3 shrink-0">
+          <button
+            type="button"
+            disabled={refreshing}
+            onClick={() => void loadDashboard(false)}
+            className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition-colors whitespace-nowrap"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+            <span>{refreshing ? 'Syncing...' : 'Refresh'}</span>
+          </button>
           {user?.profileStatus !== 'COMPLETED' && (
             <button
               type="button"
@@ -224,9 +495,84 @@ export function BorrowerDashboardPage() {
           <p className="font-mono text-2xl font-semibold text-blue-600 mt-2 tabular-nums">
             {formatINR(upcomingEmi)}
           </p>
-          <p className="text-xs text-slate-400 mt-1">Estimated monthly EMI</p>
+          <p className="text-xs text-slate-400 mt-1">
+            {nextOpenSchedule
+              ? `Due ${nextOpenSchedule.due_date} (Reminder ${nextOpenSchedule.reminder_date})`
+              : 'Estimated monthly EMI'}
+          </p>
         </div>
       </div>
+
+      {/* Active Loan Repayment Summary + Visible Pay Now Section */}
+      {activeDisbursedLoan && (
+        <div className="bg-white border border-blue-200 rounded-xl p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono text-xs font-bold px-2 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200">
+                {activeDisbursedLoan.id}
+              </span>
+              <h3 className="font-display text-base font-bold text-slate-900">
+                Active Loan Repayment Summary
+              </h3>
+              {nextOpenSchedule?.status === 'Overdue' && (
+                <span className="px-2 py-0.5 rounded bg-red-50 text-red-700 border border-red-200 text-xs font-semibold">
+                  Overdue
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 text-xs pt-1">
+              <div>
+                <div className="text-slate-500">Approved Amount</div>
+                <div className="font-mono font-bold text-slate-900 mt-0.5">
+                  {formatINR(activeDisbursedLoan.requestedAmount)}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">Scheduled Repayment</div>
+                <div className="font-mono font-bold text-blue-700 mt-0.5">
+                  {formatINR(nextOpenSchedule?.amount || upcomingEmi)}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">Next Due Date</div>
+                <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                  {nextOpenSchedule?.due_date || 'Pending Schedule'}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">Total Amount Paid</div>
+                <div className="font-mono font-bold text-emerald-700 mt-0.5">
+                  {formatINR(activeDisbursedLoan.totalRepaid)}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">Remaining Balance</div>
+                <div className="font-mono font-bold text-slate-900 mt-0.5">
+                  {formatINR(activeDisbursedLoan.outstandingBalance)}
+                </div>
+              </div>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => openPayNowModal(activeDisbursedLoan, nextOpenSchedule)}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors shadow-sm"
+            >
+              <CreditCard className="w-4 h-4" />
+              <span>Pay Now</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('repay')}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold"
+            >
+              <span>Schedule &amp; History</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Notifications Inbox */}
       {notifications.length > 0 && (
@@ -241,13 +587,36 @@ export function BorrowerDashboardPage() {
             </span>
           </div>
           <div className="divide-y divide-slate-100">
-            {notifications.slice(0, 5).map((n) => (
+            {notifications.slice(0, 8).map((n) => (
               <div key={n.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                <div>
-                  <span className={`font-semibold ${n.read ? 'text-slate-600' : 'text-slate-900'}`}>
-                    {n.title}
-                  </span>
-                  <p className="text-slate-500 mt-0.5">{n.message}</p>
+                <div className="space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className={`font-semibold ${n.read ? 'text-slate-600' : 'text-slate-900'}`}>
+                      {n.title}
+                    </span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
+                        n.read
+                          ? 'bg-slate-100 text-slate-600 border-slate-200'
+                          : 'bg-blue-50 text-blue-700 border-blue-200'
+                      }`}
+                    >
+                      {n.read ? 'Read' : 'Unread'}
+                    </span>
+                    {n.repayment_amount != null && (
+                      <span className="font-mono text-[11px] text-emerald-700 font-semibold">
+                        Amount: {formatINR(n.repayment_amount)}
+                      </span>
+                    )}
+                    {n.due_date && (
+                      <span className="font-mono text-[11px] text-slate-600">Due: {n.due_date}</span>
+                    )}
+                  </div>
+                  <p className="text-slate-500">{n.message}</p>
+                  <p className="text-[11px] font-mono text-slate-400">
+                    Notification Date: {n.notification_date || n.created_at.slice(0, 10)}
+                    {n.channel_summary ? ` · ${n.channel_summary}` : ''}
+                  </p>
                 </div>
                 {!n.read && (
                   <button
@@ -313,6 +682,11 @@ export function BorrowerDashboardPage() {
                         <div className="text-[11px] font-sans text-slate-500 truncate max-w-[160px]">
                           {loan.purpose}
                         </div>
+                        {loan.decisionReason && (
+                          <div className="text-[10px] font-sans text-blue-700 truncate max-w-[175px]" title={loan.decisionReason}>
+                            Note: {loan.decisionReason}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3.5 text-right font-mono tabular-nums text-slate-900">
                         {formatINR(loan.requestedAmount)}
@@ -327,6 +701,26 @@ export function BorrowerDashboardPage() {
                         <LoanStatusLabel status={loan.status} />
                       </td>
                       <td className="py-3.5 text-right space-x-2 whitespace-nowrap">
+                        {loan.status === 'Disbursed' && loan.outstandingBalance > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => openPayNowModal(loan)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold"
+                          >
+                            <CreditCard className="w-3 h-3" />
+                            <span>Pay Now</span>
+                          </button>
+                        )}
+                        {loan.status === 'Pending' && (
+                          <button
+                            type="button"
+                            onClick={() => startEditingLoan(loan)}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-blue-700"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            <span>Edit</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => navigate('ai-risk', loan.id)}
@@ -350,6 +744,82 @@ export function BorrowerDashboardPage() {
                 </tbody>
               </table>
             </div>
+
+            {editingLoan && (
+              <form onSubmit={handleSaveLoanEdit} className="mt-5 p-4 rounded-xl border border-blue-200 bg-blue-50/40 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h4 className="text-xs font-bold text-slate-900">
+                    Modify Pending Application ({editingLoan.id}) — Re-scores AI Risk &amp; Syncs to Lender
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={() => setEditingLoan(null)}
+                    className="text-xs text-slate-500 hover:text-slate-800"
+                  >
+                    Cancel
+                  </button>
+                </div>
+                <div className="grid sm:grid-cols-4 gap-3 text-xs">
+                  <div className="sm:col-span-2">
+                    <label className="block text-slate-600 mb-1">Purpose</label>
+                    <input
+                      type="text"
+                      required
+                      value={editPurpose}
+                      onChange={(e) => setEditPurpose(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-600 mb-1">Amount (₹)</label>
+                    <input
+                      type="number"
+                      min={1000}
+                      max={5000000}
+                      required
+                      value={editAmount}
+                      onChange={(e) => setEditAmount(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 font-mono bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-600 mb-1">Tenure (Months)</label>
+                    <select
+                      value={editTenure}
+                      onChange={(e) => setEditTenure(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white"
+                    >
+                      <option value="6">6m</option>
+                      <option value="12">12m</option>
+                      <option value="18">18m</option>
+                      <option value="24">24m</option>
+                      <option value="36">36m</option>
+                      <option value="48">48m</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="text-slate-600">Existing Monthly Debt (₹):</span>
+                    <input
+                      type="number"
+                      min={0}
+                      required
+                      value={editDebt}
+                      onChange={(e) => setEditDebt(e.target.value)}
+                      className="w-28 px-2.5 py-1.5 rounded-lg border border-slate-300 font-mono bg-white"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={savingEdit}
+                    className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold"
+                  >
+                    {savingEdit ? 'Updating...' : 'Save Changes & Update Lender Queue'}
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
 
           <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6">
@@ -373,10 +843,89 @@ export function BorrowerDashboardPage() {
         </div>
       )}
 
+      {/* Verification Documents Status & Rejection Reasons (Synced with Lender Review) */}
+      <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h3 className="font-display text-base font-bold text-slate-900 flex items-center gap-2">
+              <FileCheck2 className="w-4 h-4 text-blue-600" />
+              <span>Document Verification &amp; Review Status ({documents.length})</span>
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Live AI OCR classification and lender underwriting review outcomes for your uploaded files.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => navigate('loan-apply')}
+            className="text-xs font-semibold text-blue-600 hover:text-blue-700 self-start sm:self-auto"
+          >
+            Manage Loan Documents →
+          </button>
+        </div>
+
+        {documents.length === 0 ? (
+          <p className="text-xs text-slate-500">
+            No identity or income verification documents uploaded yet.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 text-slate-500">
+                  <th className="pb-2.5 pr-3 font-medium">Required Type</th>
+                  <th className="pb-2.5 pr-3 font-medium">File Name</th>
+                  <th className="pb-2.5 pr-3 font-medium">Detected Type</th>
+                  <th className="pb-2.5 pr-3 font-medium">Confidence</th>
+                  <th className="pb-2.5 pr-3 font-medium">Status</th>
+                  <th className="pb-2.5 pr-3 font-medium">Rejection Reason</th>
+                  <th className="pb-2.5 font-medium text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {documents.map((doc) => (
+                  <tr key={doc.id} className={doc.status === 'Rejected' ? 'bg-red-50/40' : ''}>
+                    <td className="py-3 pr-3 font-semibold text-slate-900">
+                      {doc.required_category || doc.doc_type}
+                    </td>
+                    <td className="py-3 pr-3 font-mono text-slate-700 max-w-[140px] truncate">{doc.file_name}</td>
+                    <td className="py-3 pr-3 text-slate-700">{doc.detected_category || '—'}</td>
+                    <td className="py-3 pr-3 font-mono text-slate-700">
+                      {typeof doc.ai_confidence === 'number' ? `${Math.round(doc.ai_confidence * 100)}%` : '—'}
+                    </td>
+                    <td
+                      className={`py-3 pr-3 font-semibold whitespace-nowrap ${
+                        doc.status === 'Verified'
+                          ? 'text-emerald-700'
+                          : doc.status === 'Rejected'
+                            ? 'text-red-700'
+                            : 'text-blue-700'
+                      }`}
+                    >
+                      {doc.status}
+                    </td>
+                    <td className="py-3 pr-3 text-red-700 max-w-[240px]">{doc.rejection_reason || '—'}</td>
+                    <td className="py-3 text-right">
+                      <button
+                        type="button"
+                        onClick={() => navigate(doc.category === 'kyc' ? 'identity-kyc' : 'loan-apply')}
+                        className="text-blue-600 hover:underline font-semibold whitespace-nowrap"
+                      >
+                        {doc.status === 'Rejected' ? 'Re-upload' : 'Inspect'}
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
       {/* Recent Repayment Transactions */}
       <div className="bg-white border border-slate-200 rounded-xl p-6">
         <div className="flex items-center justify-between mb-4">
-          <h3 className="font-display text-base font-bold text-slate-900">Recent Repayment Transactions</h3>
+          <h3 className="font-display text-base font-bold text-slate-900">Recent Repayment Transactions &amp; Receipts</h3>
           <button
             type="button"
             onClick={() => navigate('repay')}
@@ -396,36 +945,352 @@ export function BorrowerDashboardPage() {
             <table className="w-full text-left text-sm">
               <thead>
                 <tr className="border-b border-slate-200 text-xs text-slate-500">
-                  <th className="pb-3 font-medium">Repayment ID</th>
+                  <th className="pb-3 font-medium">Repayment / Receipt</th>
                   <th className="pb-3 font-medium">Loan ID</th>
                   <th className="pb-3 font-medium text-right">Amount Paid</th>
                   <th className="pb-3 font-medium text-right">Remaining Balance</th>
-                  <th className="pb-3 font-medium pl-4">Ledger Tx</th>
+                  <th className="pb-3 font-medium pl-4">Method / Status</th>
                   <th className="pb-3 font-medium">Timestamp</th>
+                  <th className="pb-3 font-medium text-right">Bill / Receipt</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {repayments.map((rep) => (
-                  <tr key={rep.id}>
-                    <td className="py-3 font-mono text-xs font-medium text-slate-900">{rep.id}</td>
-                    <td className="py-3 font-mono text-xs text-slate-600">{rep.loan_id}</td>
-                    <td className="py-3 text-right font-mono tabular-nums text-emerald-700 font-semibold">
-                      {formatINR(rep.amount)}
-                    </td>
-                    <td className="py-3 text-right font-mono tabular-nums text-slate-900">
-                      {formatINR(rep.remaining_balance)}
-                    </td>
-                    <td className="py-3 pl-4 font-mono text-xs text-blue-600">{rep.ledger_tx_id}</td>
-                    <td className="py-3 text-xs text-slate-500 font-mono">
-                      {new Date(rep.created_at).toLocaleString()}
-                    </td>
-                  </tr>
-                ))}
+                {repayments.map((rep) => {
+                  const rcpt =
+                    receipts.find((rc) => rc.id === rep.receipt_id || rc.repayment_id === rep.id) || null;
+                  const receiptKey = rep.receipt_id || rcpt?.id;
+                  const receiptNumber = rep.receipt_number || rcpt?.receipt_number;
+                  const isSuccess = (rep.status || 'SUCCESS') === 'SUCCESS';
+                  return (
+                    <tr key={rep.id}>
+                      <td className="py-3 font-mono text-xs font-medium text-slate-900">
+                        <div>{rep.id}</div>
+                        {receiptNumber && <div className="text-[11px] text-blue-600">{receiptNumber}</div>}
+                      </td>
+                      <td className="py-3 font-mono text-xs text-slate-600">{rep.loan_id}</td>
+                      <td
+                        className={`py-3 text-right font-mono tabular-nums font-semibold ${
+                          isSuccess ? 'text-emerald-700' : 'text-red-700'
+                        }`}
+                      >
+                        {formatINR(rep.amount)}
+                      </td>
+                      <td className="py-3 text-right font-mono tabular-nums text-slate-900">
+                        {formatINR(rep.remaining_balance)}
+                      </td>
+                      <td className="py-3 pl-4 text-xs">
+                        <div className="text-slate-700">{rep.payment_method || 'Simulated'}</div>
+                        <span
+                          className={`inline-block mt-0.5 px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
+                            isSuccess
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : 'bg-red-50 text-red-700 border-red-200'
+                          }`}
+                        >
+                          {rep.status || 'SUCCESS'}
+                        </span>
+                      </td>
+                      <td className="py-3 text-xs text-slate-500 font-mono">
+                        {new Date(rep.created_at).toLocaleString()}
+                      </td>
+                      <td className="py-3 text-right whitespace-nowrap">
+                        {isSuccess && receiptKey ? (
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void viewReceiptPdf(receiptKey, `${receiptNumber || rep.id}.pdf`)}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 hover:bg-slate-50 text-[11px] font-semibold text-slate-700"
+                            >
+                              <Receipt className="w-3 h-3 text-blue-600" />
+                              <span>View</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void downloadReceiptPdf(receiptKey, `${receiptNumber || rep.id}.pdf`)}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 hover:bg-slate-50 text-[11px] font-semibold text-slate-700"
+                            >
+                              <Download className="w-3 h-3" />
+                              <span>PDF</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={sendingReceiptId === `${receiptKey}-email`}
+                              onClick={() => void sendReceiptToChannel(receiptKey, 'email')}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 text-[11px] font-semibold"
+                            >
+                              <Mail className="w-3 h-3" />
+                              <span>Email</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={sendingReceiptId === `${receiptKey}-sms`}
+                              onClick={() => void sendReceiptToChannel(receiptKey, 'sms')}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 text-[11px] font-semibold"
+                            >
+                              <MessageSquare className="w-3 h-3" />
+                              <span>SMS</span>
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="text-[11px] text-slate-400">No receipt</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
       </div>
+
+      {/* PAY NOW MODAL */}
+      {payModalLoan && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Pay loan ${payModalLoan.id}`}
+          onClick={() => setPayModalLoan(null)}
+        >
+          <div
+            className="bg-white border border-slate-200 rounded-xl max-w-lg w-full overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-6 py-4 bg-[#0A1628] text-white flex items-center justify-between">
+              <div>
+                <div className="font-mono text-xs text-blue-300">{payModalLoan.id} · Simulated Repayment</div>
+                <h3 className="font-display text-lg font-bold">Pay Loan Installment</h3>
+              </div>
+              <button
+                type="button"
+                aria-label="Close Pay Now modal"
+                onClick={() => setPayModalLoan(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-300 hover:text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4 text-xs">
+              <div className="grid grid-cols-2 gap-3 p-3.5 rounded-lg bg-slate-50 border border-slate-200">
+                <div>
+                  <span className="text-slate-500">Approved Loan Amount</span>
+                  <div className="font-mono font-bold text-slate-900 mt-0.5">{formatINR(payModalLoan.requestedAmount)}</div>
+                </div>
+                <div>
+                  <span className="text-slate-500">Scheduled Amount</span>
+                  <div className="font-mono font-bold text-blue-700 mt-0.5">
+                    {formatINR(payModalSchedule?.amount || payModalLoan.riskPrediction?.proposedEmi || 0)}
+                  </div>
+                </div>
+                <div>
+                  <span className="text-slate-500">Next Due Date</span>
+                  <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                    {payModalSchedule?.due_date || 'Flexible Repayment'}
+                  </div>
+                </div>
+                <div>
+                  <span className="text-slate-500">Total Paid / Remaining</span>
+                  <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                    {formatINR(payModalLoan.totalRepaid)} /{' '}
+                    <strong className="text-blue-700">{formatINR(payModalLoan.outstandingBalance)}</strong>
+                  </div>
+                </div>
+              </div>
+
+              {payResult ? (
+                <div
+                  className={`p-4 rounded-xl border space-y-3 ${
+                    payResult.status === 'SUCCESS'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : 'bg-red-50 border-red-200 text-red-900'
+                  }`}
+                >
+                  <div className="font-bold text-sm flex items-center gap-2">
+                    {payResult.status === 'SUCCESS' ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-700" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 text-red-700" />
+                    )}
+                    <span>{payResult.status === 'SUCCESS' ? 'Payment Successful' : 'Payment Failed'}</span>
+                  </div>
+                  <p className="text-xs">{payResult.message}</p>
+                  {payResult.receipt && (
+                    <div className="pt-2 border-t border-emerald-200/80 space-y-2">
+                      <div className="font-mono text-[11px]">
+                        Receipt No: <strong>{payResult.receipt.receipt_number}</strong> · Tx: {payResult.repaymentId}
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void viewReceiptPdf(payResult.receipt!.id, `${payResult.receipt!.receipt_number}.pdf`)
+                          }
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white border border-emerald-300 text-emerald-900 font-semibold hover:bg-emerald-100"
+                        >
+                          <Receipt className="w-3.5 h-3.5" />
+                          <span>View Receipt</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void downloadReceiptPdf(payResult.receipt!.id, `${payResult.receipt!.receipt_number}.pdf`)
+                          }
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#0A1628] text-white font-semibold hover:bg-slate-800"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Download PDF</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void sendReceiptToChannel(payResult.receipt!.id, 'email')}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-600 text-white font-semibold hover:bg-blue-700"
+                        >
+                          <Mail className="w-3.5 h-3.5" />
+                          <span>Send Email</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void sendReceiptToChannel(payResult.receipt!.id, 'sms')}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-600 text-white font-semibold hover:bg-blue-700"
+                        >
+                          <MessageSquare className="w-3.5 h-3.5" />
+                          <span>Send SMS</span>
+                        </button>
+                      </div>
+                      {providerStatus && (!providerStatus.emailConfigured || !providerStatus.smsConfigured) && (
+                        <p className="text-[11px] text-slate-600">
+                          Note: Real Email ({providerStatus.emailConfigured ? 'Active' : 'Env not set'}) / SMS ({providerStatus.smsConfigured ? 'Active' : 'Env not set'}). In-app receipt is saved and downloadable.
+                        </p>
+                      )}
+                    </div>
+                  )}
+                  <div className="flex justify-end pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setPayModalLoan(null)}
+                      className="px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold"
+                    >
+                      Done
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <form onSubmit={handleConfirmPayNow} className="space-y-4">
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="font-semibold text-slate-700">Repayment Amount (₹)</label>
+                      <div className="flex items-center gap-2">
+                        {payModalSchedule && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPayAmount(
+                                String(Math.min(Math.round(payModalSchedule.amount), Math.round(payModalLoan.outstandingBalance)))
+                              )
+                            }
+                            className="text-[11px] font-semibold text-blue-600 hover:underline"
+                          >
+                            Scheduled ({formatINR(payModalSchedule.amount)})
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setPayAmount(String(Math.round(payModalLoan.outstandingBalance)))}
+                          className="text-[11px] font-semibold text-blue-600 hover:underline"
+                        >
+                          Full Balance
+                        </button>
+                      </div>
+                    </div>
+                    <input
+                      type="number"
+                      min={1}
+                      max={Math.max(1, Math.round(payModalLoan.outstandingBalance))}
+                      required
+                      value={payAmount}
+                      onChange={(e) => setPayAmount(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 font-mono text-sm"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">Payment Method (Simulated)</label>
+                    <select
+                      value={payMethod}
+                      onChange={(e) => setPayMethod(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs"
+                    >
+                      <option value="Simulated UPI / FinTrust Wallet">Simulated UPI / FinTrust Wallet</option>
+                      <option value="Simulated NetBanking">Simulated NetBanking</option>
+                      <option value="Simulated Debit Card">Simulated Debit Card</option>
+                      <option value="Simulated Bank NEFT">Simulated Bank NEFT</option>
+                    </select>
+                  </div>
+
+                  <label className="flex items-center gap-2 text-[11px] text-slate-600 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={simulatePayFailure}
+                      onChange={(e) => setSimulatePayFailure(e.target.checked)}
+                      className="rounded border-slate-300"
+                    />
+                    <span>Simulate declined payment gateway (verifies no balance deduction &amp; no receipt issued)</span>
+                  </label>
+
+                  <div className="flex items-center justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setPayModalLoan(null)}
+                      className="px-4 py-2 rounded-lg border border-slate-300 text-slate-700 font-semibold"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={submittingPay || payModalLoan.outstandingBalance <= 0}
+                      className="px-5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold disabled:opacity-60"
+                    >
+                      {submittingPay ? 'Processing Payment...' : 'Confirm Payment'}
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* RECEIPT PDF PREVIEW MODAL */}
+      {receiptPreview && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/70 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setReceiptPreview(null)}
+        >
+          <div
+            className="bg-white rounded-xl max-w-4xl w-full h-[85vh] flex flex-col overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3 bg-[#0A1628] text-white flex items-center justify-between">
+              <span className="text-sm font-semibold truncate">{receiptPreview.name}</span>
+              <button
+                type="button"
+                aria-label="Close receipt preview"
+                onClick={() => setReceiptPreview(null)}
+                className="p-1 rounded hover:bg-slate-800"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="flex-1 bg-slate-100 p-2">
+              <iframe src={receiptPreview.url} title={receiptPreview.name} className="w-full h-full rounded bg-white" />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -1158,24 +2023,45 @@ export function LoanApplicationPage() {
 }
 
 export function LoanRepaymentPage() {
-  const { user, apiFetch, notify, navigate } = useAuth();
+  const { user, token, apiFetch, notify, navigate } = useAuth();
   const [loans, setLoans] = useState<LoanRecord[]>([]);
   const [repayments, setRepayments] = useState<RepaymentRecord[]>([]);
+  const [schedules, setSchedules] = useState<RepaymentScheduleRecord[]>([]);
+  const [receipts, setReceipts] = useState<PaymentReceiptRecord[]>([]);
+  const [providerStatus, setProviderStatus] = useState<NotificationProviderStatus | null>(null);
   const [selectedLoanId, setSelectedLoanId] = useState<string>('');
+  const [selectedScheduleId, setSelectedScheduleId] = useState<string>('');
   const [amount, setAmount] = useState('5000');
+  const [paymentMethod, setPaymentMethod] = useState('Simulated UPI / FinTrust Wallet');
+  const [simulateFailure, setSimulateFailure] = useState(false);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [latestReceipt, setLatestReceipt] = useState<PaymentReceiptRecord | null>(null);
+  const [receiptPreview, setReceiptPreview] = useState<{ url: string; name: string } | null>(null);
+  const [sendingKey, setSendingKey] = useState<string | null>(null);
 
   async function refresh() {
-    const [loanRes, repRes] = await Promise.all([
+    const [loanRes, repRes, schRes, rcptRes] = await Promise.all([
       apiFetch<{ loans: LoanRecord[] }>('/api/loans'),
       apiFetch<{ repayments: RepaymentRecord[] }>('/api/repayments'),
+      apiFetch<{ schedules: RepaymentScheduleRecord[]; providerStatus?: NotificationProviderStatus }>(
+        '/api/repayment-schedules'
+      ),
+      apiFetch<{ receipts: PaymentReceiptRecord[] }>('/api/receipts'),
     ]);
     setLoans(loanRes.loans);
     setRepayments(repRes.repayments);
+    setSchedules(schRes.schedules || []);
+    setReceipts(rcptRes.receipts || []);
+    if (schRes.providerStatus) setProviderStatus(schRes.providerStatus);
     const active = loanRes.loans.find((l) => l.status === 'Disbursed') || loanRes.loans[0];
     if (active && !selectedLoanId) {
       setSelectedLoanId(active.id);
+      const nextSch = (schRes.schedules || []).find((s) => s.loan_id === active.id && s.status !== 'Paid');
+      if (nextSch) {
+        setSelectedScheduleId(nextSch.id);
+        setAmount(String(Math.min(Math.round(nextSch.amount), Math.round(active.outstandingBalance))));
+      }
     }
   }
 
@@ -1185,7 +2071,83 @@ export function LoanRepaymentPage() {
       .finally(() => setLoading(false));
   }, []);
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && receiptPreview) setReceiptPreview(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [receiptPreview]);
+
+  useEffect(() => {
+    return () => {
+      if (receiptPreview?.url) URL.revokeObjectURL(receiptPreview.url);
+    };
+  }, [receiptPreview]);
+
   const selectedLoan = loans.find((l) => l.id === selectedLoanId) || null;
+  const loanSchedules = schedules.filter((s) => s.loan_id === selectedLoanId);
+  const nextSchedule = loanSchedules.find((s) => s.status !== 'Paid' && s.status !== 'Cancelled') || null;
+
+  async function viewReceiptPdf(receiptKey: string, filename: string) {
+    try {
+      const headers: HeadersInit = token ? { Authorization: `Bearer ${token}` } : {};
+      const res = await fetch(`/api/receipts/${encodeURIComponent(receiptKey)}/pdf`, {
+        headers,
+        credentials: 'include',
+      });
+      if (!res.ok) throw new Error('Unable to load receipt PDF.');
+      const blob = await res.blob();
+      setReceiptPreview({ url: URL.createObjectURL(blob), name: filename });
+    } catch (err: any) {
+      notify('error', err.message);
+    }
+  }
+
+  async function downloadReceiptPdf(receiptKey: string, filename: string) {
+    try {
+      const headers: HeadersInit = token ? { Authorization: `Bearer ${token}` } : {};
+      const res = await fetch(`/api/receipts/${encodeURIComponent(receiptKey)}/pdf?download=1`, {
+        headers,
+        credentials: 'include',
+      });
+      if (!res.ok) throw new Error('Unable to download receipt PDF.');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+    } catch (err: any) {
+      notify('error', err.message);
+    }
+  }
+
+  async function sendReceiptChannel(receiptKey: string, channel: 'email' | 'sms') {
+    setSendingKey(`${receiptKey}-${channel}`);
+    try {
+      const res = await apiFetch<{ deliveries: ChannelDispatchResult[] }>(
+        `/api/receipts/${encodeURIComponent(receiptKey)}/send`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ channel }),
+        }
+      );
+      const entry = res.deliveries[0];
+      if (entry?.status === 'SENT') {
+        notify('success', `Receipt sent via ${entry.channel} to ${entry.recipient}.`);
+      } else {
+        notify('info', `${entry?.channel || channel.toUpperCase()} status: ${entry?.status} — ${entry?.errorMessage || ''}`);
+      }
+    } catch (err: any) {
+      notify('error', err.message);
+    } finally {
+      setSendingKey(null);
+    }
+  }
 
   async function handleRepay(e: React.FormEvent) {
     e.preventDefault();
@@ -1194,17 +2156,18 @@ export function LoanRepaymentPage() {
     try {
       const res = await apiFetch<{
         loan: LoanRecord;
-        repayment: {
-          id: string;
-          amount: number;
-          remainingBalance: number;
-          contractTxHash: string;
-          createdAt: string;
-        };
+        repayment: RepaymentRecord;
+        receipt?: PaymentReceiptRecord;
         ledgerBlock: { txId: string };
       }>(`/api/loans/${selectedLoan.id}/repay`, {
         method: 'POST',
-        body: JSON.stringify({ amount: Number(amount) }),
+        body: JSON.stringify({
+          amount: Number(amount),
+          paymentMethod,
+          scheduleId: selectedScheduleId || nextSchedule?.id || null,
+          idempotencyKey: `repay-page-${selectedLoan.id}-${Date.now()}`,
+          simulateFailure,
+        }),
       });
 
       void syncRepaymentToFirestore({
@@ -1212,20 +2175,22 @@ export function LoanRepaymentPage() {
         loanId: selectedLoan.id,
         borrowerId: user.id,
         amount: res.repayment.amount,
-        remainingBalance: res.repayment.remainingBalance,
-        contractTxHash: res.repayment.contractTxHash,
-        createdAt: res.repayment.createdAt,
+        remainingBalance: res.repayment.remaining_balance,
+        contractTxHash: res.repayment.contract_tx_hash,
+        createdAt: res.repayment.created_at,
       });
 
+      setLatestReceipt(res.receipt || null);
       notify(
         'success',
         `Repayment of ${formatINR(Number(amount))} confirmed! Remaining balance: ${formatINR(
           res.loan.outstandingBalance
-        )} (Block ${res.ledgerBlock.txId}).`
+        )} (${res.receipt?.receipt_number || res.ledgerBlock.txId}).`
       );
       await refresh();
     } catch (err: any) {
       notify('error', err.message || 'Repayment reverted by smart contract.');
+      await refresh().catch(() => undefined);
     } finally {
       setSubmitting(false);
     }
@@ -1259,8 +2224,8 @@ export function LoanRepaymentPage() {
             <div>
               <h2 className="font-display text-lg font-bold text-slate-900">Execute Loan Repayment</h2>
               <p className="text-xs text-slate-500 mt-1">
-                Calls <code className="font-mono text-blue-600">recordRepayment()</code> on FinTrustLoanManager.sol
-                and logs a SHA-256 ledger block.
+                Calls <code className="font-mono text-blue-600">recordRepayment()</code> on FinTrustLoanManager.sol,
+                logs a SHA-256 block, and generates an official PDF bill receipt.
               </p>
             </div>
 
@@ -1271,7 +2236,13 @@ export function LoanRepaymentPage() {
               <select
                 id="repay-loan-select"
                 value={selectedLoanId}
-                onChange={(e) => setSelectedLoanId(e.target.value)}
+                onChange={(e) => {
+                  const lid = e.target.value;
+                  setSelectedLoanId(lid);
+                  const ns = schedules.find((s) => s.loan_id === lid && s.status !== 'Paid');
+                  setSelectedScheduleId(ns?.id || '');
+                  if (ns) setAmount(String(Math.round(ns.amount)));
+                }}
                 className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 text-sm bg-white"
               >
                 {repayableLoans.map((l) => (
@@ -1285,8 +2256,20 @@ export function LoanRepaymentPage() {
             {selectedLoan && (
               <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-2 text-sm">
                 <div className="flex justify-between">
-                  <span className="text-slate-500">Original Principal</span>
+                  <span className="text-slate-500">Approved Principal</span>
                   <span className="font-mono tabular-nums font-medium">{formatINR(selectedLoan.requestedAmount)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Scheduled Installment</span>
+                  <span className="font-mono tabular-nums font-medium text-blue-700">
+                    {formatINR(nextSchedule?.amount || selectedLoan.riskPrediction?.proposedEmi || 0)}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Next Due Date / 3-Day Reminder</span>
+                  <span className="font-mono text-xs text-slate-800">
+                    {nextSchedule ? `${nextSchedule.due_date} (Rem ${nextSchedule.reminder_date})` : 'No pending date'}
+                  </span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-500">Total Repaid</span>
@@ -1309,13 +2292,24 @@ export function LoanRepaymentPage() {
                   <label htmlFor="repay-amount" className="text-sm font-medium text-slate-700">
                     Repayment Amount (₹)
                   </label>
-                  <button
-                    type="button"
-                    onClick={() => setAmount('5000')}
-                    className="text-xs font-semibold text-blue-600 hover:underline"
-                  >
-                    Preset ₹5,000
-                  </button>
+                  <div className="flex items-center gap-2">
+                    {nextSchedule && (
+                      <button
+                        type="button"
+                        onClick={() => setAmount(String(Math.round(nextSchedule.amount)))}
+                        className="text-xs font-semibold text-blue-600 hover:underline"
+                      >
+                        Scheduled {formatINR(nextSchedule.amount)}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setAmount('5000')}
+                      className="text-xs font-semibold text-blue-600 hover:underline"
+                    >
+                      ₹5,000
+                    </button>
+                  </div>
                 </div>
                 <input
                   id="repay-amount"
@@ -1328,6 +2322,31 @@ export function LoanRepaymentPage() {
                 />
               </div>
 
+              <div>
+                <label className="block text-sm font-medium text-slate-700 mb-1">
+                  Payment Method (Simulated)
+                </label>
+                <select
+                  value={paymentMethod}
+                  onChange={(e) => setPaymentMethod(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 text-sm bg-white"
+                >
+                  <option value="Simulated UPI / FinTrust Wallet">Simulated UPI / FinTrust Wallet</option>
+                  <option value="Simulated NetBanking">Simulated NetBanking</option>
+                  <option value="Simulated Debit Card">Simulated Debit Card</option>
+                </select>
+              </div>
+
+              <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={simulateFailure}
+                  onChange={(e) => setSimulateFailure(e.target.checked)}
+                  className="rounded border-slate-300"
+                />
+                <span>Simulate gateway failure (test rollback &amp; no receipt)</span>
+              </label>
+
               <button
                 type="submit"
                 disabled={submitting || !selectedLoan || selectedLoan.status === 'Repaid'}
@@ -1338,49 +2357,243 @@ export function LoanRepaymentPage() {
                   {selectedLoan?.status === 'Repaid'
                     ? 'Loan Fully Repaid'
                     : submitting
-                      ? 'Executing Smart Contract...'
-                      : 'Submit Repayment'}
+                      ? 'Processing Payment...'
+                      : 'Pay Now'}
                 </span>
               </button>
             </form>
-          </div>
 
-          <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6">
-            <h3 className="font-display text-base font-bold text-slate-900 mb-4">Verified Repayment History</h3>
-            {repayments.length === 0 ? (
-              <p className="text-sm text-slate-500">No repayments recorded yet for this account.</p>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-sm">
-                  <thead>
-                    <tr className="border-b border-slate-200 text-xs text-slate-500">
-                      <th className="pb-3 font-medium">Loan ID</th>
-                      <th className="pb-3 font-medium text-right">Paid</th>
-                      <th className="pb-3 font-medium text-right">New Balance</th>
-                      <th className="pb-3 font-medium pl-4">Contract Tx Hash</th>
-                      <th className="pb-3 font-medium">Ledger Block</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {repayments.map((r) => (
-                      <tr key={r.id}>
-                        <td className="py-3 font-mono text-xs text-slate-900">{r.loan_id}</td>
-                        <td className="py-3 text-right font-mono tabular-nums text-emerald-700 font-semibold">
-                          {formatINR(r.amount)}
-                        </td>
-                        <td className="py-3 text-right font-mono tabular-nums text-slate-900">
-                          {formatINR(r.remaining_balance)}
-                        </td>
-                        <td className="py-3 pl-4 font-mono text-xs text-slate-500 truncate max-w-[140px]">
-                          {r.contract_tx_hash.slice(0, 14)}...
-                        </td>
-                        <td className="py-3 font-mono text-xs text-blue-600">{r.ledger_tx_id}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+            {latestReceipt && (
+              <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 space-y-2 text-xs">
+                <div className="font-bold text-emerald-900">
+                  Official Bill Generated: {latestReceipt.receipt_number}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void viewReceiptPdf(latestReceipt.id, `${latestReceipt.receipt_number}.pdf`)}
+                    className="px-2.5 py-1 rounded bg-white border border-emerald-300 font-semibold text-emerald-900"
+                  >
+                    View Receipt
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void downloadReceiptPdf(latestReceipt.id, `${latestReceipt.receipt_number}.pdf`)}
+                    className="px-2.5 py-1 rounded bg-[#0A1628] text-white font-semibold"
+                  >
+                    Download PDF
+                  </button>
+                  <button
+                    type="button"
+                    disabled={sendingKey === `${latestReceipt.id}-email`}
+                    onClick={() => void sendReceiptChannel(latestReceipt.id, 'email')}
+                    className="px-2.5 py-1 rounded bg-blue-600 text-white font-semibold"
+                  >
+                    Send Email
+                  </button>
+                  <button
+                    type="button"
+                    disabled={sendingKey === `${latestReceipt.id}-sms`}
+                    onClick={() => void sendReceiptChannel(latestReceipt.id, 'sms')}
+                    className="px-2.5 py-1 rounded bg-blue-600 text-white font-semibold"
+                  >
+                    Send SMS
+                  </button>
+                </div>
+                {providerStatus && (
+                  <div className="text-[11px] text-slate-600">
+                    Email: {providerStatus.emailConfigured ? providerStatus.emailProvider : 'Not Configured'} · SMS:{' '}
+                    {providerStatus.smsConfigured ? providerStatus.smsProvider : 'Not Configured'}
+                  </div>
+                )}
               </div>
             )}
+          </div>
+
+          <div className="lg:col-span-7 space-y-6">
+            {/* Scheduled Installments Card */}
+            <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
+              <h3 className="font-display text-base font-bold text-slate-900 flex items-center gap-2">
+                <Calendar className="w-4 h-4 text-blue-600" />
+                <span>Repayment Schedule &amp; Automatic 3-Day Reminders</span>
+              </h3>
+              {loanSchedules.length === 0 ? (
+                <p className="text-xs text-slate-500">No installment dates scheduled yet by the lender.</p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-slate-500">
+                        <th className="pb-2 font-medium">#</th>
+                        <th className="pb-2 font-medium">Amount</th>
+                        <th className="pb-2 font-medium">Due Date</th>
+                        <th className="pb-2 font-medium">3-Day Reminder</th>
+                        <th className="pb-2 font-medium">Status</th>
+                        <th className="pb-2 font-medium text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {loanSchedules.map((s) => (
+                        <tr key={s.id}>
+                          <td className="py-2.5 font-mono font-semibold">#{s.installment_number}</td>
+                          <td className="py-2.5 font-mono font-semibold">{formatINR(s.amount)}</td>
+                          <td className="py-2.5 font-mono">{s.due_date}</td>
+                          <td className="py-2.5 font-mono text-blue-600">{s.reminder_date}</td>
+                          <td className="py-2.5">
+                            <span
+                              className={`px-2 py-0.5 rounded border text-[10px] font-semibold ${
+                                s.status === 'Paid'
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : s.status === 'Overdue'
+                                    ? 'bg-red-50 text-red-700 border-red-200'
+                                    : 'bg-blue-50 text-blue-700 border-blue-200'
+                              }`}
+                            >
+                              {s.status}
+                            </span>
+                          </td>
+                          <td className="py-2.5 text-right">
+                            {s.status !== 'Paid' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedScheduleId(s.id);
+                                  setAmount(String(Math.round(s.amount)));
+                                }}
+                                className="px-2.5 py-1 rounded bg-blue-600 text-white text-[11px] font-semibold hover:bg-blue-700"
+                              >
+                                Select &amp; Pay
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            {/* Verified Repayment History & PDF Bills */}
+            <div className="bg-white border border-slate-200 rounded-xl p-6">
+              <h3 className="font-display text-base font-bold text-slate-900 mb-4">
+                Verified Repayment History &amp; Official PDF Receipts
+              </h3>
+              {repayments.length === 0 ? (
+                <p className="text-sm text-slate-500">No repayments recorded yet for this account.</p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-sm">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-xs text-slate-500">
+                        <th className="pb-3 font-medium">Loan / Receipt</th>
+                        <th className="pb-3 font-medium text-right">Paid</th>
+                        <th className="pb-3 font-medium text-right">New Balance</th>
+                        <th className="pb-3 font-medium pl-4">Method / Status</th>
+                        <th className="pb-3 font-medium text-right">Bill Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {repayments.map((r) => {
+                        const rcpt = receipts.find((rc) => rc.id === r.receipt_id || rc.repayment_id === r.id) || null;
+                        const receiptKey = r.receipt_id || rcpt?.id;
+                        const receiptNum = r.receipt_number || rcpt?.receipt_number;
+                        const isSuccess = (r.status || 'SUCCESS') === 'SUCCESS';
+                        return (
+                          <tr key={r.id}>
+                            <td className="py-3 font-mono text-xs text-slate-900">
+                              <div>{r.loan_id}</div>
+                              <div className="text-[11px] text-blue-600">{receiptNum || r.id}</div>
+                            </td>
+                            <td
+                              className={`py-3 text-right font-mono tabular-nums font-semibold ${
+                                isSuccess ? 'text-emerald-700' : 'text-red-700'
+                              }`}
+                            >
+                              {formatINR(r.amount)}
+                            </td>
+                            <td className="py-3 text-right font-mono tabular-nums text-slate-900">
+                              {formatINR(r.remaining_balance)}
+                            </td>
+                            <td className="py-3 pl-4 text-xs">
+                              <div className="text-slate-700">{r.payment_method || 'Simulated'}</div>
+                              <span className="font-mono text-[10px] text-slate-500">{r.status || 'SUCCESS'}</span>
+                            </td>
+                            <td className="py-3 text-right whitespace-nowrap">
+                              {isSuccess && receiptKey ? (
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => void viewReceiptPdf(receiptKey, `${receiptNum || r.id}.pdf`)}
+                                    className="px-2 py-1 rounded border border-slate-200 text-[11px] font-semibold hover:bg-slate-50"
+                                  >
+                                    View
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void downloadReceiptPdf(receiptKey, `${receiptNum || r.id}.pdf`)}
+                                    className="px-2 py-1 rounded border border-slate-200 text-[11px] font-semibold hover:bg-slate-50"
+                                  >
+                                    PDF
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={sendingKey === `${receiptKey}-email`}
+                                    onClick={() => void sendReceiptChannel(receiptKey, 'email')}
+                                    className="px-2 py-1 rounded bg-blue-50 text-blue-700 border border-blue-200 text-[11px] font-semibold"
+                                  >
+                                    Email
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={sendingKey === `${receiptKey}-sms`}
+                                    onClick={() => void sendReceiptChannel(receiptKey, 'sms')}
+                                    className="px-2 py-1 rounded bg-blue-50 text-blue-700 border border-blue-200 text-[11px] font-semibold"
+                                  >
+                                    SMS
+                                  </button>
+                                </div>
+                              ) : (
+                                <span className="text-xs text-slate-400">No bill</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {receiptPreview && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/70 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setReceiptPreview(null)}
+        >
+          <div
+            className="bg-white rounded-xl max-w-4xl w-full h-[85vh] flex flex-col overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3 bg-[#0A1628] text-white flex items-center justify-between">
+              <span className="text-sm font-semibold truncate">{receiptPreview.name}</span>
+              <button
+                type="button"
+                aria-label="Close receipt preview"
+                onClick={() => setReceiptPreview(null)}
+                className="p-1 rounded hover:bg-slate-800"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="flex-1 bg-slate-100 p-2">
+              <iframe src={receiptPreview.url} title={receiptPreview.name} className="w-full h-full rounded bg-white" />
+            </div>
           </div>
         </div>
       )}

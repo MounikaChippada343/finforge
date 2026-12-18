@@ -7,10 +7,13 @@ import { createServer as createViteServer } from 'vite';
 import PDFDocument from 'pdfkit';
 import {
   appendLedgerBlock,
+  computeReminderDate,
   createNotification,
   db,
   getRequiredDocumentsForBorrower,
   initializeDatabaseSeed,
+  PAYMENT_RECEIPTS_DIR,
+  recordAuditorEvent,
   recordBiometricAudit,
   recordLoginActivity,
   recordSignatureAudit,
@@ -32,9 +35,11 @@ import { creditRiskModel } from './server/mlEngine.ts';
 import { LedgerBlock, verifyLedgerChain } from './server/blockchainEngine.ts';
 import { ContractStateRecord, smartContractEngine } from './server/smartContractEngine.ts';
 import {
+  computeIpfsCidV1,
   generateLoanAgreementPdf,
+  generatePaymentReceiptPdf,
   isPinataConfigured,
-  retrieveFromLocalIpfs,
+  retrieveFromIpfsWithIntegrity,
   storeToIpfs,
 } from './server/ipfsEngine.ts';
 import {
@@ -46,6 +51,12 @@ import {
   revokeUserPasskey,
 } from './server/webauthnEngine.ts';
 import { classifyUploadedDocument } from './server/documentClassifier.ts';
+import {
+  dispatchMultiChannelNotification,
+  formatLongDate,
+  getNotificationProviderStatus,
+  processDueRepaymentNotifications,
+} from './server/notificationService.ts';
 
 interface AuthenticatedRequest extends Request {
   user?: JwtPayload;
@@ -63,24 +74,103 @@ const FIREBASE_CONFIG = (() => {
   return null;
 })();
 
+const SESSION_COOKIE_NAME = 'fintrust_session';
+
+function parseCookies(req: Request): Record<string, string> {
+  const header = req.headers.cookie;
+  if (!header) return {};
+  const out: Record<string, string> = {};
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    const val = part.slice(eq + 1).trim();
+    if (key) {
+      try {
+        out[key] = decodeURIComponent(val);
+      } catch {
+        out[key] = val;
+      }
+    }
+  }
+  return out;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const xfProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return req.secure || xfProto === 'https';
+}
+
+function setSessionCookie(req: Request, res: Response, token: string) {
+  const secure = isHttpsRequest(req);
+  const attrs = secure
+    ? `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=43200`
+    : `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200`;
+  res.setHeader('Set-Cookie', attrs);
+}
+
+function clearSessionCookie(req: Request, res: Response) {
+  const secure = isHttpsRequest(req);
+  const attrs = secure
+    ? `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0`
+    : `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+  res.setHeader('Set-Cookie', attrs);
+}
+
 function getBearerToken(req: Request): string | null {
   const auth = req.headers.authorization;
   if (!auth || !auth.startsWith('Bearer ')) return null;
   return auth.slice(7).trim();
 }
 
+function isSafeCookieMutationOrigin(req: Request): boolean {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    const parsedOrigin = new URL(origin);
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+    return Boolean(host) && parsedOrigin.host.toLowerCase() === host;
+  } catch {
+    return false;
+  }
+}
+
 function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
-  const token = getBearerToken(req);
+  const bearer = getBearerToken(req);
+  const cookieToken = parseCookies(req)[SESSION_COOKIE_NAME] || null;
+  const token = bearer || cookieToken;
   if (!token) {
-    res.status(401).json({ error: 'Authentication required. Missing Bearer token.' });
+    res.status(401).json({ error: 'Authentication required. Please sign in.' });
     return;
+  }
+  if (!bearer && cookieToken && !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase())) {
+    if (!isSafeCookieMutationOrigin(req)) {
+      res.status(403).json({ error: 'Invalid request origin for cookie-authenticated mutation.' });
+      return;
+    }
   }
   const payload = verifyJwt(token);
   if (!payload) {
     res.status(401).json({ error: 'Session expired or invalid token. Please sign in again.' });
     return;
   }
-  req.user = payload;
+  // Always read authoritative role & identity from database to prevent token/frontend role spoofing
+  const userRow = db
+    .prepare('SELECT id, email, full_name, role, did, wallet_address FROM users WHERE id = ?')
+    .get(payload.sub) as any;
+  if (!userRow) {
+    res.status(401).json({ error: 'Authenticated account no longer exists.' });
+    return;
+  }
+  req.user = {
+    ...payload,
+    sub: userRow.id,
+    email: userRow.email,
+    fullName: userRow.full_name,
+    role: userRow.role as UserRole,
+    did: userRow.did,
+    walletAddress: userRow.wallet_address,
+  };
   next();
 }
 
@@ -130,6 +220,8 @@ function formatSignatureRow(row: any) {
     status: row.status as 'Not Uploaded' | 'Uploaded' | 'Verified',
     consentConfirmed: Boolean(row.consent_confirmed),
     consentTimestamp: row.consent_timestamp || '',
+    consentStatement: row.consent_statement || '',
+    integritySealHex: row.integrity_seal_hex || row.signature_digest_hex || '',
     signatureDigestHex: row.signature_digest_hex || '',
     uploadedAt: row.uploaded_at,
     verifiedAt: row.verified_at || '',
@@ -296,10 +388,59 @@ function recomputeUserDocumentStatus(userId: string, loanPurposeOverride?: strin
   return { docStatus, requiredSpecs, uploadedRows };
 }
 
+function syncScheduleOverdueStatuses() {
+  const today = new Date().toISOString().slice(0, 10);
+  const now = new Date().toISOString();
+  db.prepare(
+    `UPDATE repayment_schedules
+     SET status = 'Overdue', updated_at = ?
+     WHERE status IN ('Upcoming', 'Pending') AND due_date < ?`
+  ).run(now, today);
+}
+
+function getEnrichedRepayments(whereClause = '', params: any[] = []) {
+  return db
+    .prepare(
+      `SELECT r.*, u.full_name as borrower_name, u.email as borrower_email, u.did as borrower_did
+       FROM repayments r
+       LEFT JOIN users u ON r.borrower_id = u.id
+       ${whereClause}
+       ORDER BY r.created_at DESC`
+    )
+    .all(...params) as any[];
+}
+
+function getEnrichedSchedules(whereClause = '', params: any[] = []) {
+  syncScheduleOverdueStatuses();
+  return db
+    .prepare(
+      `SELECT s.*, l.requested_amount, l.outstanding_balance, l.total_repaid, l.status as loan_status,
+              l.purpose, l.loan_tenure_months, u.full_name as borrower_name, u.email as borrower_email, u.did as borrower_did
+       FROM repayment_schedules s
+       JOIN loans l ON s.loan_id = l.id
+       JOIN users u ON s.borrower_id = u.id
+       ${whereClause}
+       ORDER BY CASE WHEN s.status = 'Overdue' THEN 0 WHEN s.status IN ('Upcoming','Pending') THEN 1 ELSE 2 END, s.due_date ASC, s.installment_number ASC`
+    )
+    .all(...params) as any[];
+}
+
 async function startServer() {
   await initializeDatabaseSeed();
+  await processDueRepaymentNotifications().catch((err) => {
+    console.warn('Initial reminder sweep warning:', err?.message || err);
+  });
+  const reminderTimer = setInterval(() => {
+    void processDueRepaymentNotifications().catch((err) => {
+      console.warn('Scheduled reminder sweep warning:', err?.message || err);
+    });
+  }, 60_000);
+  if (typeof reminderTimer.unref === 'function') {
+    reminderTimer.unref();
+  }
 
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '10mb' }));
 
   // Health & Platform Capabilities
@@ -321,7 +462,8 @@ async function startServer() {
       const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
       const password = typeof req.body.password === 'string' ? req.body.password : '';
       const confirmPassword = typeof req.body.confirmPassword === 'string' ? req.body.confirmPassword : '';
-      const requestedRole = req.body.role === 'lender' ? 'lender' : 'borrower';
+      const requestedRole: UserRole =
+        req.body.role === 'lender' ? 'lender' : req.body.role === 'auditor' ? 'auditor' : 'borrower';
       const firebaseUid = typeof req.body.firebaseUid === 'string' ? req.body.firebaseUid.trim() : '';
 
       if (fullName.length < 2 || fullName.length > 80) {
@@ -353,13 +495,17 @@ async function startServer() {
       const identity = await createDemoIdentity({ fullName, email, role: requestedRole });
       const createdAt = new Date().toISOString();
 
-      // IMPORTANT: Registration creates ONLY a basic authenticated account with INCOMPLETE profile and unverified KYC.
+      // IMPORTANT: Borrower registration creates ONLY a basic authenticated account with INCOMPLETE profile and unverified KYC.
       // Never auto-populate personal/professional/financial fields or fictional sample person data!
+      const initialProfileStatus = requestedRole === 'borrower' ? 'INCOMPLETE' : 'COMPLETED';
+      const initialIdentityStatus = requestedRole === 'borrower' ? 'Not Started' : 'Verified';
+      const initialDocStatus = requestedRole === 'borrower' ? 'Documents Pending' : 'All Required Documents Submitted';
+
       db.prepare(
         `INSERT INTO users (
           id, full_name, email, password_hash, role, did, wallet_address, credential_json, avatar_url,
           profile_status, identity_status, document_status, biometric_status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 'INCOMPLETE', 'Not Started', 'Documents Pending', 'Not Enabled', ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, 'Not Enabled', ?, ?)`
       ).run(
         id,
         fullName,
@@ -369,6 +515,9 @@ async function startServer() {
         identity.did,
         identity.walletAddress,
         JSON.stringify(identity.credential),
+        initialProfileStatus,
+        initialIdentityStatus,
+        initialDocStatus,
         createdAt,
         createdAt
       );
@@ -376,7 +525,9 @@ async function startServer() {
       createNotification(
         id,
         'Welcome to FinTrust',
-        'Your basic account is created. Please complete your 4-step profile and digital KYC verification to apply for loans.',
+        requestedRole === 'borrower'
+          ? 'Your basic account is created. Please complete your 4-step profile and digital KYC verification to apply for loans.'
+          : `Your ${requestedRole === 'auditor' ? 'Auditor' : 'Lender/Admin'} role account has been provisioned and anchored on the ledger.`,
         'info'
       );
       recordLoginActivity(
@@ -388,13 +539,18 @@ async function startServer() {
 
       await appendLedgerBlock({
         loanId: 'IDENTITY-REGISTRY',
-        eventType: requestedRole === 'lender' ? 'LENDER_REGISTERED' : 'BORROWER_REGISTERED',
+        eventType:
+          requestedRole === 'lender'
+            ? 'LENDER_REGISTERED'
+            : requestedRole === 'auditor'
+              ? 'AUDITOR_REGISTERED'
+              : 'BORROWER_REGISTERED',
         actorDid: identity.did,
         payload: {
           fullName,
           role: requestedRole,
           walletAddress: identity.walletAddress,
-          profileStatus: 'INCOMPLETE',
+          profileStatus: initialProfileStatus,
         },
       });
 
@@ -407,6 +563,7 @@ async function startServer() {
         walletAddress: identity.walletAddress,
       });
 
+      setSessionCookie(req, res, token);
       const row = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
       res.status(201).json({
         token,
@@ -446,17 +603,24 @@ async function startServer() {
       walletAddress: row.wallet_address,
     });
 
+    setSessionCookie(req, res, token);
     res.json({
       token,
       user: sanitizeUserRow(row),
     });
   });
 
+  app.post('/api/auth/logout', (req, res) => {
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
+  });
+
   // Exchange verified Firebase ID Token (from Google Sign-In or Firebase Email Auth) for backend session
   app.post('/api/auth/firebase-exchange', async (req, res) => {
     try {
       const idToken = typeof req.body.idToken === 'string' ? req.body.idToken.trim() : '';
-      const requestedRole = req.body.role === 'lender' ? 'lender' : 'borrower';
+      const requestedRole: UserRole =
+        req.body.role === 'lender' ? 'lender' : req.body.role === 'auditor' ? 'auditor' : 'borrower';
       if (!idToken || !FIREBASE_CONFIG?.apiKey) {
         res.status(400).json({ error: 'Firebase ID token is required.' });
         return;
@@ -538,6 +702,7 @@ async function startServer() {
         walletAddress: row.wallet_address,
       });
 
+      setSessionCookie(req, res, token);
       res.json({ token, user: sanitizeUserRow(row) });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Firebase session exchange failed.' });
@@ -552,7 +717,15 @@ async function startServer() {
     }
     const user = sanitizeUserRow(row);
     const verification = verifyIdentityCredential(user.credential);
-    res.json({ user, credentialVerification: verification });
+    const freshToken = signJwt({
+      sub: row.id,
+      email: row.email,
+      fullName: row.full_name,
+      role: row.role as UserRole,
+      did: row.did,
+      walletAddress: row.wallet_address,
+    });
+    res.json({ user, token: freshToken, credentialVerification: verification });
   });
 
   app.post('/api/identity/verify', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -596,6 +769,13 @@ async function startServer() {
       .all(req.user!.sub);
     const passkeys = listUserPasskeys(req.user!.sub);
 
+    const repayments = getEnrichedRepayments('WHERE r.borrower_id = ?', [req.user!.sub]);
+    const repaymentSchedules = getEnrichedSchedules('WHERE s.borrower_id = ?', [req.user!.sub]);
+    const paymentReceipts = db
+      .prepare('SELECT * FROM payment_receipts WHERE borrower_id = ? ORDER BY generated_at DESC')
+      .all(req.user!.sub);
+    const providerStatus = getNotificationProviderStatus();
+
     res.json({
       user: sanitizeUserRow(userRow),
       profile: formatProfileRow(profileRow),
@@ -608,6 +788,10 @@ async function startServer() {
       passkeys,
       biometricAuditEvents,
       documentAuditEvents,
+      repayments,
+      repaymentSchedules,
+      paymentReceipts,
+      providerStatus,
     });
   });
 
@@ -937,18 +1121,24 @@ async function startServer() {
   app.post('/api/kyc/sign-confirm', requireAuth, async (req: AuthenticatedRequest, res) => {
     const kycRow = db.prepare('SELECT * FROM identity_verifications WHERE user_id = ?').get(req.user!.sub) as any;
     const challenge = kycRow?.challenge_nonce || `FINTRUST-KYC-${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
+    const consentAccepted = req.body?.consentAccepted !== false;
+    if (!consentAccepted) {
+      res.status(400).json({ error: 'Explicit KYC challenge confirmation consent is required.' });
+      return;
+    }
     const now = new Date().toISOString();
 
-    const sigDigest = crypto
-      .createHmac('sha256', req.user!.did)
-      .update(`${challenge}|${req.user!.sub}|${now}`)
-      .digest('hex');
-    const signatureHex = `0x${sigDigest}`;
+    // Server-side SHA-256 audit attestation linking this challenge nonce + timestamp + user DID
+    // (clearly labeled as a challenge attestation digest, not a user-held private key signature)
+    const challengeAttestationHex = `sha256:${crypto
+      .createHash('sha256')
+      .update(`${challenge}|${req.user!.sub}|${req.user!.did}|${now}`)
+      .digest('hex')}`;
 
     const hasKycDoc =
       (
         db
-          .prepare(`SELECT COUNT(*) as cnt FROM loan_documents WHERE user_id = ? AND category = 'kyc'`)
+          .prepare(`SELECT COUNT(*) as cnt FROM loan_documents WHERE user_id = ? AND category = 'kyc' AND status != 'Rejected'`)
           .get(req.user!.sub) as { cnt: number }
       ).cnt > 0;
     const hasDemoRefs = Boolean(kycRow?.demo_aadhaar_ref && kycRow?.demo_pan_ref && kycRow?.name_match_status === 'Matched');
@@ -959,13 +1149,13 @@ async function startServer() {
         `UPDATE identity_verifications SET
           digital_signature_verified = 1, signature_hex = ?, credential_timestamp = ?, identity_status = ?, updated_at = ?
          WHERE user_id = ?`
-      ).run(signatureHex, now, nextIdentityStatus, now, req.user!.sub);
+      ).run(challengeAttestationHex, now, nextIdentityStatus, now, req.user!.sub);
     } else {
       db.prepare(
         `INSERT INTO identity_verifications (
           user_id, challenge_nonce, digital_signature_verified, signature_hex, credential_timestamp, identity_status, updated_at
         ) VALUES (?, ?, 1, ?, ?, ?, ?)`
-      ).run(req.user!.sub, challenge, signatureHex, now, nextIdentityStatus, now);
+      ).run(req.user!.sub, challenge, challengeAttestationHex, now, nextIdentityStatus, now);
     }
 
     db.prepare('UPDATE users SET identity_status = ?, updated_at = ? WHERE id = ?').run(
@@ -978,7 +1168,7 @@ async function startServer() {
       createNotification(
         req.user!.sub,
         'Digital Identity Verified',
-        'Your simulated Demo KYC and signed identity confirmation are complete.',
+        'Your simulated Demo KYC and challenge confirmation are complete.',
         'success'
       );
     }
@@ -1069,8 +1259,8 @@ async function startServer() {
         db.prepare(
           `UPDATE user_signatures SET
             file_name = ?, mime_type = ?, storage_path = ?, render_image_path = ?, sha256_hex = ?,
-            status = 'Uploaded', consent_confirmed = 0, consent_timestamp = '', signature_digest_hex = '',
-            uploaded_at = ?, verified_at = ''
+            status = 'Uploaded', consent_confirmed = 0, consent_timestamp = '', consent_statement = '',
+            integrity_seal_hex = '', signature_digest_hex = '', uploaded_at = ?, verified_at = ''
            WHERE user_id = ?`
         ).run(safeFileName, mimeType, storagePath, renderImagePath, sha256Hex, now, req.user!.sub);
       } else {
@@ -1088,7 +1278,7 @@ async function startServer() {
         userId: req.user!.sub,
         signatureId: sigId,
         action: existing ? 'SIGNATURE_REPLACED' : 'SIGNATURE_UPLOADED',
-        details: `Uploaded ${safeFileName} (${mimeType}, sha256=${sha256Hex.slice(0, 16)}...). Awaiting explicit e-signature consent & integrity verification.`,
+        details: `Uploaded ${safeFileName} (${mimeType}, image_sha256=${sha256Hex.slice(0, 16)}...). Awaiting explicit signer consent confirmation.`,
         actorId: req.user!.sub,
       });
 
@@ -1111,14 +1301,14 @@ async function startServer() {
     try {
       const consentConfirmed = Boolean(req.body.consentConfirmed);
       const statement = String(
-        req.body.statement || 'I confirm this uploaded signature is my authorized signature for FinTrust loan agreements.'
+        req.body.statement || 'I confirm this uploaded signature image belongs to me and I consent to attach it to my FinTrust loan confirmation documents.'
       )
         .trim()
         .slice(0, 300);
 
       if (!consentConfirmed) {
         res.status(400).json({
-          error: 'Explicit signer consent is required. Uploading an image alone does not verify an e-signature.',
+          error: 'Explicit signer consent is required before confirming this signature for loan agreements.',
         });
         return;
       }
@@ -1150,36 +1340,40 @@ async function startServer() {
       }
 
       const now = new Date().toISOString();
-      const signatureDigestHex = `0x${crypto
-        .createHmac('sha256', req.user!.did)
+      // Deterministic SHA-256 document-integrity seal binding the uploaded image hash + consent statement + timestamp.
+      // Explicitly NOT claimed as a borrower private-key signature.
+      const integritySealHex = `sha256:${crypto
+        .createHash('sha256')
         .update(`${sigRow.id}|${req.user!.sub}|${computedSha}|${now}|${statement}`)
         .digest('hex')}`;
 
       db.prepare(
         `UPDATE user_signatures SET
-          status = 'Verified', consent_confirmed = 1, consent_timestamp = ?, signature_digest_hex = ?, verified_at = ?
+          status = 'Verified', consent_confirmed = 1, consent_timestamp = ?, consent_statement = ?,
+          integrity_seal_hex = ?, signature_digest_hex = ?, verified_at = ?
          WHERE user_id = ?`
-      ).run(now, signatureDigestHex, now, req.user!.sub);
+      ).run(now, statement, integritySealHex, integritySealHex, now, req.user!.sub);
 
       db.prepare(`UPDATE users SET signature_status = 'Verified', updated_at = ? WHERE id = ?`).run(now, req.user!.sub);
 
       recordSignatureAudit({
         userId: req.user!.sub,
         signatureId: sigRow.id,
-        action: 'SIGNATURE_VERIFIED',
-        details: `Cryptographic e-signature verified with explicit consent (digest=${signatureDigestHex.slice(0, 18)}..., sha256=${computedSha.slice(0, 16)}...).`,
+        action: 'SIGNATURE_CONSENT_VERIFIED',
+        details: `Explicit signer consent recorded and image SHA-256 verified (${computedSha.slice(0, 16)}...). Integrity seal=${integritySealHex.slice(0, 22)}...`,
         actorId: req.user!.sub,
       });
 
       await appendLedgerBlock({
         loanId: 'IDENTITY-REGISTRY',
-        eventType: 'E_SIGNATURE_VERIFIED' as any,
+        eventType: 'SIGNATURE_CONSENT_RECORDED' as any,
         actorDid: req.user!.did,
         payload: {
           signatureId: sigRow.id,
-          fileSha256: computedSha,
-          signatureDigestHex,
+          imageSha256: computedSha,
+          integritySealHex,
           consentConfirmed: true,
+          consentTimestamp: now,
         },
       });
 
@@ -1194,7 +1388,7 @@ async function startServer() {
         auditEvents,
       });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Signature verification failed.' });
+      res.status(500).json({ error: err?.message || 'Signature consent confirmation failed.' });
     }
   });
 
@@ -1226,6 +1420,59 @@ async function startServer() {
     res.setHeader('Content-Type', contentType);
     res.setHeader('Cache-Control', 'no-store');
     res.send(fs.readFileSync(filePath));
+  });
+
+  app.post('/api/signatures/:userId/admin-verify', requireAuth, requireRole(['lender', 'admin']), (req: AuthenticatedRequest, res) => {
+    const targetUserId = String(req.params.userId || '').trim();
+    const action = req.body.status === 'Uploaded' ? 'Uploaded' : 'Verified';
+    const note = typeof req.body.note === 'string' ? req.body.note.trim().slice(0, 240) : '';
+    const sigRow = db.prepare('SELECT * FROM user_signatures WHERE user_id = ?').get(targetUserId) as any;
+    if (!sigRow) {
+      res.status(404).json({ error: 'Borrower signature has not been uploaded yet.' });
+      return;
+    }
+    const resolvedRender = path.resolve(sigRow.render_image_path);
+    if (!resolvedRender.startsWith(USER_SIGNATURES_DIR + path.sep) || !fs.existsSync(resolvedRender)) {
+      res.status(404).json({ error: 'Signature file is missing on disk.' });
+      return;
+    }
+    const diskBytes = fs.readFileSync(resolvedRender);
+    const computedSha = crypto.createHash('sha256').update(diskBytes).digest('hex');
+    if (computedSha !== sigRow.sha256_hex) {
+      res.status(409).json({ error: 'Signature SHA-256 mismatch detected; cannot mark verified.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const sealHex =
+      sigRow.integrity_seal_hex ||
+      `sha256:${crypto
+        .createHash('sha256')
+        .update(`${sigRow.id}|${targetUserId}|${computedSha}|${now}|LENDER_ADMIN_REVIEW`)
+        .digest('hex')}`;
+
+    db.prepare(
+      `UPDATE user_signatures SET status = ?, verified_at = ?, integrity_seal_hex = ?, signature_digest_hex = ? WHERE user_id = ?`
+    ).run(action, action === 'Verified' ? now : '', sealHex, sealHex, targetUserId);
+    db.prepare(`UPDATE users SET signature_status = ?, updated_at = ? WHERE id = ?`).run(action, now, targetUserId);
+
+    recordSignatureAudit({
+      userId: targetUserId,
+      signatureId: sigRow.id,
+      action: action === 'Verified' ? 'LENDER_SIGNATURE_VERIFIED' : 'LENDER_SIGNATURE_REOPENED',
+      details: note || `Lender/Admin (${req.user!.fullName}) marked signature as ${action} after SHA-256 inspection.`,
+      actorId: req.user!.sub,
+    });
+
+    createNotification(
+      targetUserId,
+      action === 'Verified' ? 'Borrower Signature Verified' : 'Signature Review Updated',
+      note || `Lender/Admin ${req.user!.fullName} set your signature verification status to ${action}.`,
+      action === 'Verified' ? 'success' : 'info'
+    );
+
+    const updated = db.prepare('SELECT * FROM user_signatures WHERE user_id = ?').get(targetUserId);
+    res.json({ signature: formatSignatureRow(updated) });
   });
 
   // ---------------- REAL WEBAUTHN / FIDO2 BIOMETRIC PASSKEY AUTH ----------------
@@ -1343,6 +1590,7 @@ async function startServer() {
         walletAddress: userRow.wallet_address,
       });
 
+      setSessionCookie(req, res, token);
       res.json({
         verified: true,
         token,
@@ -1939,8 +2187,10 @@ async function startServer() {
       res.status(403).json({ error: 'Borrowers can only access their own loans.' });
       return;
     }
-    const repayments = db
-      .prepare('SELECT * FROM repayments WHERE loan_id = ? ORDER BY created_at DESC')
+    const repayments = getEnrichedRepayments('WHERE r.loan_id = ?', [row.id]);
+    const schedules = getEnrichedSchedules('WHERE s.loan_id = ?', [row.id]);
+    const receipts = db
+      .prepare('SELECT * FROM payment_receipts WHERE loan_id = ? ORDER BY generated_at DESC')
       .all(row.id);
     const documents = db
       .prepare('SELECT * FROM ipfs_documents WHERE loan_id = ? ORDER BY created_at DESC')
@@ -1962,6 +2212,8 @@ async function startServer() {
     res.json({
       loan: formatLoanRow(row),
       repayments,
+      schedules,
+      receipts,
       documents,
       verificationDocuments,
       contractTxs,
@@ -2153,8 +2405,109 @@ async function startServer() {
     }
   });
 
-  // Lender Approve / Reject
-  app.post('/api/loans/:id/decision', requireAuth, requireRole(['lender']), async (req: AuthenticatedRequest, res) => {
+  // Borrower modifies an existing Pending loan application (updates lender records & AI score immediately)
+  app.put('/api/loans/:id', requireAuth, requireRole(['borrower']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const loanRow = db.prepare('SELECT * FROM loans WHERE id = ?').get(req.params.id) as any;
+      if (!loanRow) {
+        res.status(404).json({ error: 'Loan not found.' });
+        return;
+      }
+      if (loanRow.borrower_id !== req.user!.sub) {
+        res.status(403).json({ error: 'Borrowers can only modify their own loan applications.' });
+        return;
+      }
+      if (loanRow.status !== 'Pending') {
+        res.status(400).json({ error: `Only Pending applications can be modified. Current status: ${loanRow.status}.` });
+        return;
+      }
+
+      const purpose = typeof req.body.purpose === 'string' && req.body.purpose.trim() ? req.body.purpose.trim() : loanRow.purpose;
+      const monthlyIncome = req.body.monthlyIncome !== undefined ? Number(req.body.monthlyIncome) : loanRow.monthly_income;
+      const requestedAmount = req.body.requestedAmount !== undefined ? Number(req.body.requestedAmount) : loanRow.requested_amount;
+      const existingMonthlyDebt =
+        req.body.existingMonthlyDebt !== undefined ? Number(req.body.existingMonthlyDebt) : loanRow.existing_monthly_debt;
+      const repaymentHistoryScore =
+        req.body.repaymentHistoryScore !== undefined ? Number(req.body.repaymentHistoryScore) : loanRow.repayment_history_score;
+      const loanTenureMonths =
+        req.body.loanTenureMonths !== undefined ? Math.round(Number(req.body.loanTenureMonths)) : loanRow.loan_tenure_months;
+      const employmentStability =
+        req.body.employmentStability !== undefined ? Math.round(Number(req.body.employmentStability)) : loanRow.employment_stability;
+
+      if (
+        !Number.isFinite(monthlyIncome) ||
+        monthlyIncome < 1000 ||
+        !Number.isFinite(requestedAmount) ||
+        requestedAmount < 1000 ||
+        requestedAmount > 5000000 ||
+        !Number.isFinite(existingMonthlyDebt) ||
+        existingMonthlyDebt < 0 ||
+        !Number.isFinite(repaymentHistoryScore) ||
+        repaymentHistoryScore < 0 ||
+        repaymentHistoryScore > 100 ||
+        !Number.isFinite(loanTenureMonths) ||
+        loanTenureMonths < 3 ||
+        loanTenureMonths > 60 ||
+        employmentStability < 0 ||
+        employmentStability > 3
+      ) {
+        res.status(400).json({ error: 'Please enter valid financial parameters within allowed bounds.' });
+        return;
+      }
+
+      const prediction = creditRiskModel.predict({
+        monthlyIncome,
+        requestedAmount,
+        existingMonthlyDebt,
+        repaymentHistoryScore,
+        loanTenureMonths,
+        employmentStability,
+      });
+
+      const now = new Date().toISOString();
+      db.prepare(
+        `UPDATE loans SET
+          purpose = ?, monthly_income = ?, requested_amount = ?, outstanding_balance = ?,
+          existing_monthly_debt = ?, repayment_history_score = ?, loan_tenure_months = ?,
+          employment_stability = ?, risk_category = ?, risk_prediction_json = ?, updated_at = ?
+         WHERE id = ?`
+      ).run(
+        purpose,
+        monthlyIncome,
+        requestedAmount,
+        requestedAmount,
+        existingMonthlyDebt,
+        repaymentHistoryScore,
+        loanTenureMonths,
+        employmentStability,
+        prediction.riskCategory,
+        JSON.stringify(prediction),
+        now,
+        loanRow.id
+      );
+
+      const updateBlock = await appendLedgerBlock({
+        loanId: loanRow.id,
+        eventType: 'LOAN_APPLICATION_UPDATED' as any,
+        actorDid: req.user!.did,
+        payload: {
+          purpose,
+          requestedAmount,
+          loanTenureMonths,
+          riskCategory: prediction.riskCategory,
+          proposedEmi: prediction.proposedEmi,
+        },
+      });
+
+      const updated = db.prepare('SELECT * FROM loans WHERE id = ?').get(loanRow.id);
+      res.json({ loan: formatLoanRow(updated), ledgerBlock: updateBlock });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to update loan application.' });
+    }
+  });
+
+  // Lender/Admin Approve / Reject
+  app.post('/api/loans/:id/decision', requireAuth, requireRole(['lender', 'admin']), async (req: AuthenticatedRequest, res) => {
     try {
       const loanRow = db.prepare('SELECT * FROM loans WHERE id = ?').get(req.params.id) as any;
       if (!loanRow) {
@@ -2227,8 +2580,8 @@ async function startServer() {
     }
   });
 
-  // Lender Simulated Smart Contract Disbursement
-  app.post('/api/loans/:id/disburse', requireAuth, requireRole(['lender']), async (req: AuthenticatedRequest, res) => {
+  // Lender/Admin Simulated Smart Contract Disbursement
+  app.post('/api/loans/:id/disburse', requireAuth, requireRole(['lender', 'admin']), async (req: AuthenticatedRequest, res) => {
     try {
       const loanRow = db.prepare('SELECT * FROM loans WHERE id = ?').get(req.params.id) as any;
       if (!loanRow) {
@@ -2252,6 +2605,43 @@ async function startServer() {
       const now = new Date().toISOString();
       db.prepare(`UPDATE loans SET status = 'Disbursed', updated_at = ? WHERE id = ?`).run(now, loanRow.id);
 
+      // Seed initial installment schedule if none exists yet
+      const existingSchedule = db
+        .prepare('SELECT id FROM repayment_schedules WHERE loan_id = ? LIMIT 1')
+        .get(loanRow.id);
+      if (!existingSchedule && Number(loanRow.outstanding_balance) > 0) {
+        const due = new Date();
+        due.setUTCDate(due.getUTCDate() + 30);
+        const dueDate = due.toISOString().slice(0, 10);
+        const reminderDate = computeReminderDate(dueDate);
+        let defaultEmi = Math.round(Number(loanRow.outstanding_balance) / Math.max(1, Number(loanRow.loan_tenure_months) || 12));
+        try {
+          const parsedRisk = JSON.parse(loanRow.risk_prediction_json || '{}');
+          if (Number(parsedRisk.proposedEmi) > 0) {
+            defaultEmi = Math.min(Math.round(parsedRisk.proposedEmi), Number(loanRow.outstanding_balance));
+          }
+        } catch {
+          // keep fallback
+        }
+        const schId = `SCH-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
+        db.prepare(
+          `INSERT INTO repayment_schedules (
+            id, loan_id, borrower_id, installment_number, amount, due_date, reminder_date,
+            frequency, status, paid_amount, paid_at, created_by, created_at, updated_at
+          ) VALUES (?, ?, ?, 1, ?, ?, ?, 'Monthly', 'Upcoming', 0, '', ?, ?, ?)`
+        ).run(
+          schId,
+          loanRow.id,
+          loanRow.borrower_id,
+          Math.max(1, defaultEmi),
+          dueDate,
+          reminderDate,
+          req.user!.sub,
+          now,
+          now
+        );
+      }
+
       const block = await appendLedgerBlock({
         loanId: loanRow.id,
         eventType: 'LOAN_DISBURSED',
@@ -2267,7 +2657,8 @@ async function startServer() {
         loanRow.borrower_id,
         `Loan ${loanRow.id} Disbursed`,
         `₹${Number(loanRow.requested_amount).toLocaleString('en-IN')} has been disbursed via FinTrustLoanManager.sol.`,
-        'success'
+        'success',
+        { loanId: loanRow.id, notificationDate: now.slice(0, 10) }
       );
 
       const updated = db.prepare('SELECT * FROM loans WHERE id = ?').get(loanRow.id);
@@ -2277,73 +2668,338 @@ async function startServer() {
     }
   });
 
-  // Borrower Repayment
-  app.post('/api/loans/:id/repay', requireAuth, requireRole(['borrower']), async (req: AuthenticatedRequest, res) => {
+  // Borrower Repayment (or Lender/Admin simulated repayment servicing) with atomic updates & PDF receipt generation
+  app.post('/api/loans/:id/repay', requireAuth, requireRole(['borrower', 'lender', 'admin']), async (req: AuthenticatedRequest, res) => {
     try {
       const loanRow = db.prepare('SELECT * FROM loans WHERE id = ?').get(req.params.id) as any;
       if (!loanRow) {
         res.status(404).json({ error: 'Loan not found.' });
         return;
       }
-      if (loanRow.borrower_id !== req.user!.sub) {
+      if (req.user!.role === 'borrower' && loanRow.borrower_id !== req.user!.sub) {
         res.status(403).json({ error: 'You can only make repayments on your own loans.' });
         return;
       }
 
-      const amount = Number(req.body.amount);
-      const currentState = toContractState(loanRow);
-      const receipt = smartContractEngine.executeRecordRepayment({
-        loanId: loanRow.id,
-        borrowerAddress: req.user!.walletAddress,
-        amount,
-        state: currentState,
-      });
-      saveContractReceipt(receipt);
+      const amount = Math.round(Number(req.body.amount));
+      const paymentMethod = String(req.body.paymentMethod || 'Simulated UPI / FinTrust Wallet')
+        .trim()
+        .slice(0, 80);
+      const scheduleId = req.body.scheduleId ? String(req.body.scheduleId).trim() : null;
+      const idempotencyKey = req.body.idempotencyKey ? String(req.body.idempotencyKey).trim().slice(0, 100) : null;
+      const simulateFailure = Boolean(req.body.simulateFailure);
 
-      if (receipt.status === 'REVERTED' || !receipt.resultingState) {
-        res.status(400).json({ error: receipt.revertReason || 'Repayment reverted.', contractReceipt: receipt });
+      if (!Number.isFinite(amount) || amount <= 0) {
+        res.status(400).json({ error: 'Repayment amount must be greater than zero.' });
         return;
       }
 
-      const nextBalance = receipt.resultingState.outstandingBalance;
-      const nextStatus = receipt.resultingState.status;
-      const nextTotalRepaid = Number(loanRow.total_repaid) + Math.round(amount);
+      // Prevent duplicate submission if idempotencyKey already succeeded
+      if (idempotencyKey) {
+        const dupRep = db
+          .prepare(`SELECT * FROM repayments WHERE idempotency_key = ? AND loan_id = ? AND status = 'SUCCESS'`)
+          .get(idempotencyKey, loanRow.id) as any;
+        if (dupRep) {
+          const existingReceipt = dupRep.receipt_id
+            ? db.prepare('SELECT * FROM payment_receipts WHERE id = ?').get(dupRep.receipt_id)
+            : null;
+          res.json({
+            duplicatePrevented: true,
+            loan: formatLoanRow(loanRow),
+            repayment: dupRep,
+            receipt: existingReceipt,
+            deliveries: [],
+          });
+          return;
+        }
+      }
+
       const now = new Date().toISOString();
 
-      db.prepare(
-        `UPDATE loans SET outstanding_balance = ?, total_repaid = ?, status = ?, updated_at = ? WHERE id = ?`
-      ).run(nextBalance, nextTotalRepaid, nextStatus, now, loanRow.id);
+      // Explicit simulated payment gateway failure — NEVER generates a receipt or deducts balance
+      if (simulateFailure) {
+        const failRepId = `REP-FAIL-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
+        const failBlock = await appendLedgerBlock({
+          loanId: loanRow.id,
+          eventType: 'REPAYMENT_FAILED',
+          actorDid: req.user!.did,
+          payload: {
+            attemptedAmount: amount,
+            paymentMethod,
+            reason: 'Simulated payment gateway authorization declined',
+            recordedByRole: req.user!.role,
+          },
+        });
+        db.prepare(
+          `INSERT INTO repayments (
+            id, loan_id, borrower_id, schedule_id, amount, previous_balance, remaining_balance,
+            payment_method, status, receipt_id, receipt_number, contract_tx_hash, ledger_tx_id, idempotency_key, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'FAILED', NULL, NULL, 'REVERTED-SIMULATED-GATEWAY', ?, ?, ?)`
+        ).run(
+          failRepId,
+          loanRow.id,
+          loanRow.borrower_id,
+          scheduleId,
+          amount,
+          Math.round(Number(loanRow.outstanding_balance)),
+          Math.round(Number(loanRow.outstanding_balance)),
+          paymentMethod,
+          failBlock.txId,
+          idempotencyKey,
+          now
+        );
+        res.status(400).json({
+          error: 'Simulated payment gateway declined the transaction. No balance was deducted and no receipt was generated.',
+          paymentStatus: 'FAILED',
+          repaymentId: failRepId,
+          ledgerBlock: failBlock,
+        });
+        return;
+      }
+
+      const currentState = toContractState(loanRow);
+      const contractReceipt = smartContractEngine.executeRecordRepayment({
+        loanId: loanRow.id,
+        borrowerAddress: loanRow.borrower_wallet,
+        amount,
+        state: currentState,
+      });
+      saveContractReceipt(contractReceipt);
+
+      if (contractReceipt.status === 'REVERTED' || !contractReceipt.resultingState) {
+        await appendLedgerBlock({
+          loanId: loanRow.id,
+          eventType: 'REPAYMENT_FAILED',
+          actorDid: req.user!.did,
+          payload: {
+            attemptedAmount: amount,
+            paymentMethod,
+            reason: contractReceipt.revertReason || 'Smart contract execution reverted',
+            contractTxHash: contractReceipt.txHash,
+          },
+        });
+        res.status(400).json({
+          error: contractReceipt.revertReason || 'Repayment reverted by smart contract.',
+          paymentStatus: 'FAILED',
+          contractReceipt,
+        });
+        return;
+      }
+
+      const previousBalance = Math.round(Number(loanRow.outstanding_balance));
+      const nextBalance = contractReceipt.resultingState.outstandingBalance;
+      const nextStatus = contractReceipt.resultingState.status;
+      const nextTotalRepaid = Math.round(Number(loanRow.total_repaid)) + amount;
+
+      const repId = `REP-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
+      const rcptId = `RCPT-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
+      const rcptNumber = `RCPT-${new Date().getUTCFullYear()}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
 
       const block = await appendLedgerBlock({
         loanId: loanRow.id,
         eventType: 'REPAYMENT_COMPLETED',
         actorDid: req.user!.did,
         payload: {
-          amountPaid: Math.round(amount),
+          repaymentId: repId,
+          receiptNumber: rcptNumber,
+          amountPaid: amount,
+          previousBalance,
           remainingBalance: nextBalance,
+          paymentMethod,
           status: nextStatus,
-          contractTxHash: receipt.txHash,
+          recordedByRole: req.user!.role,
+          contractTxHash: contractReceipt.txHash,
         },
       });
 
-      const repId = `REP-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
-      db.prepare(
-        `INSERT INTO repayments (id, loan_id, borrower_id, amount, remaining_balance, contract_tx_hash, ledger_tx_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(repId, loanRow.id, req.user!.sub, Math.round(amount), nextBalance, receipt.txHash, block.txId, now);
+      // Generate official PDF bill/receipt before persisting transaction so receipt row is complete
+      const contractArtifact = smartContractEngine.getArtifact();
+      const pdfBuffer = await generatePaymentReceiptPdf({
+        receiptNumber: rcptNumber,
+        repaymentId: repId,
+        loanId: loanRow.id,
+        borrowerId: loanRow.borrower_id,
+        borrowerName: loanRow.borrower_name,
+        borrowerDid: loanRow.borrower_did,
+        amountPaid: amount,
+        previousBalance,
+        remainingBalance: nextBalance,
+        paymentStatus: 'SUCCESS',
+        paymentMethod,
+        paidAt: now,
+        contractTxHash: contractReceipt.txHash,
+        ledgerTxId: block.txId,
+        contractAddress: loanRow.contract_address || contractArtifact.contractAddress,
+      });
 
-      const updated = db.prepare('SELECT * FROM loans WHERE id = ?').get(loanRow.id);
-      res.json({
-        loan: formatLoanRow(updated),
-        repayment: {
-          id: repId,
-          amount: Math.round(amount),
-          remainingBalance: nextBalance,
-          contractTxHash: receipt.txHash,
-          ledgerTxId: block.txId,
-          createdAt: now,
+      const pdfPath = path.resolve(PAYMENT_RECEIPTS_DIR, `${rcptNumber}.pdf`);
+      if (!pdfPath.startsWith(PAYMENT_RECEIPTS_DIR + path.sep)) {
+        throw new Error('Invalid receipt storage path.');
+      }
+      fs.writeFileSync(pdfPath, pdfBuffer);
+
+      const ipfsRes = await storeToIpfs(pdfBuffer, `${rcptNumber}.pdf`, 'application/pdf');
+
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare(
+          `UPDATE loans SET outstanding_balance = ?, total_repaid = ?, status = ?, updated_at = ? WHERE id = ?`
+        ).run(nextBalance, nextTotalRepaid, nextStatus, now, loanRow.id);
+
+        // Settle matching scheduled installment (or earliest unpaid installment)
+        let targetSched: any = null;
+        if (scheduleId) {
+          targetSched = db
+            .prepare(`SELECT * FROM repayment_schedules WHERE id = ? AND loan_id = ? AND status != 'Paid'`)
+            .get(scheduleId, loanRow.id);
+        }
+        if (!targetSched) {
+          targetSched = db
+            .prepare(
+              `SELECT * FROM repayment_schedules
+               WHERE loan_id = ? AND status IN ('Overdue', 'Pending', 'Upcoming')
+               ORDER BY due_date ASC, installment_number ASC LIMIT 1`
+            )
+            .get(loanRow.id);
+        }
+        if (targetSched) {
+          const newPaid = Number(targetSched.paid_amount || 0) + amount;
+          if (newPaid >= Number(targetSched.amount) || nextBalance <= 0) {
+            db.prepare(
+              `UPDATE repayment_schedules
+               SET status = 'Paid', paid_amount = ?, paid_at = ?, updated_at = ?
+               WHERE id = ?`
+            ).run(newPaid, now, now, targetSched.id);
+          } else {
+            db.prepare(
+              `UPDATE repayment_schedules
+               SET paid_amount = ?, updated_at = ?
+               WHERE id = ?`
+            ).run(newPaid, now, targetSched.id);
+          }
+        }
+        if (nextBalance <= 0) {
+          db.prepare(
+            `UPDATE repayment_schedules
+             SET status = 'Paid', paid_at = COALESCE(NULLIF(paid_at, ''), ?), updated_at = ?
+             WHERE loan_id = ? AND status != 'Paid'`
+          ).run(now, now, loanRow.id);
+        }
+
+        const verifiedBy = req.user!.role !== 'borrower' ? req.user!.sub : null;
+        const verifiedAt = req.user!.role !== 'borrower' ? now : null;
+
+        db.prepare(
+          `INSERT INTO repayments (
+            id, loan_id, borrower_id, schedule_id, amount, previous_balance, remaining_balance,
+            payment_method, status, receipt_id, receipt_number, contract_tx_hash, ledger_tx_id,
+            idempotency_key, verified_by, verified_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'SUCCESS', ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          repId,
+          loanRow.id,
+          loanRow.borrower_id,
+          targetSched?.id || scheduleId || null,
+          amount,
+          previousBalance,
+          nextBalance,
+          paymentMethod,
+          rcptId,
+          rcptNumber,
+          contractReceipt.txHash,
+          block.txId,
+          idempotencyKey,
+          verifiedBy,
+          verifiedAt,
+          now
+        );
+
+        db.prepare(
+          `INSERT INTO payment_receipts (
+            id, receipt_number, repayment_id, loan_id, borrower_id, borrower_name,
+            amount_paid, previous_balance, remaining_balance, payment_status, payment_method,
+            contract_tx_hash, ledger_tx_id, sha256_hex, ipfs_cid, pdf_path, generated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'SUCCESS', ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          rcptId,
+          rcptNumber,
+          repId,
+          loanRow.id,
+          loanRow.borrower_id,
+          loanRow.borrower_name,
+          amount,
+          previousBalance,
+          nextBalance,
+          paymentMethod,
+          contractReceipt.txHash,
+          block.txId,
+          ipfsRes.sha256Hex,
+          ipfsRes.cid,
+          pdfPath,
+          now
+        );
+
+        db.prepare(
+          `INSERT INTO ipfs_documents (
+            id, cid, loan_id, file_name, doc_type, mime_type, size_bytes, sha256_hex,
+            storage_mode, external_verified, pinata_error, gateway_url, uploaded_by_did, created_at
+          ) VALUES (?, ?, ?, ?, 'Payment Receipt PDF', 'application/pdf', ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          `DOC-${crypto.randomUUID().slice(0, 8).toUpperCase()}`,
+          ipfsRes.cid,
+          loanRow.id,
+          `${rcptNumber}.pdf`,
+          ipfsRes.sizeBytes,
+          ipfsRes.sha256Hex,
+          ipfsRes.storageMode,
+          ipfsRes.externalVerified ? 1 : 0,
+          ipfsRes.pinataError || '',
+          ipfsRes.gatewayUrl,
+          req.user!.did,
+          now
+        );
+        db.exec('COMMIT');
+      } catch (txErr) {
+        try {
+          db.exec('ROLLBACK');
+        } catch {
+          // ignore rollback errors if not in active transaction
+        }
+        throw txErr;
+      }
+
+      const confirmationMsg = `Payment Confirmed: ₹${amount.toLocaleString('en-IN')} received for ${loanRow.id} via ${paymentMethod}. Receipt ${rcptNumber} generated. Remaining balance: ₹${nextBalance.toLocaleString('en-IN')}.`;
+      const dispatch = await dispatchMultiChannelNotification({
+        userId: loanRow.borrower_id,
+        loanId: loanRow.id,
+        scheduleId,
+        receiptId: rcptId,
+        triggerType: 'PAYMENT_CONFIRMATION',
+        title: `Repayment Confirmed – ${rcptNumber}`,
+        message: confirmationMsg,
+        emailSubject: `FinTrust Payment Receipt ${rcptNumber} (${loanRow.id})`,
+        smsBody: `FinTrust Receipt ${rcptNumber}: Paid INR ${amount.toLocaleString('en-IN')} for ${loanRow.id}. Bal: INR ${nextBalance.toLocaleString('en-IN')}.`,
+        type: 'success',
+        repaymentAmount: amount,
+        notificationDate: now.slice(0, 10),
+        attachment: {
+          filename: `${rcptNumber}.pdf`,
+          content: pdfBuffer,
+          contentType: 'application/pdf',
         },
-        contractReceipt: receipt,
+      });
+
+      const updatedLoan = db.prepare('SELECT * FROM loans WHERE id = ?').get(loanRow.id);
+      const repaymentRow = getEnrichedRepayments('WHERE r.id = ?', [repId])[0];
+      const receiptRow = db.prepare('SELECT * FROM payment_receipts WHERE id = ?').get(rcptId);
+
+      res.json({
+        loan: formatLoanRow(updatedLoan),
+        repayment: repaymentRow,
+        receipt: receiptRow,
+        deliveries: dispatch.deliveries,
+        providerStatus: getNotificationProviderStatus(),
+        contractReceipt,
         ledgerBlock: block,
       });
     } catch (err: any) {
@@ -2354,9 +3010,400 @@ async function startServer() {
   app.get('/api/repayments', requireAuth, (req: AuthenticatedRequest, res) => {
     const rows =
       req.user!.role === 'borrower'
-        ? db.prepare('SELECT * FROM repayments WHERE borrower_id = ? ORDER BY created_at DESC').all(req.user!.sub)
-        : db.prepare('SELECT * FROM repayments ORDER BY created_at DESC').all();
+        ? getEnrichedRepayments('WHERE r.borrower_id = ?', [req.user!.sub])
+        : getEnrichedRepayments();
     res.json({ repayments: rows });
+  });
+
+  app.post('/api/repayments/:id/verify', requireAuth, requireRole(['lender', 'admin']), (req: AuthenticatedRequest, res) => {
+    const rep = db.prepare('SELECT * FROM repayments WHERE id = ?').get(req.params.id) as any;
+    if (!rep) {
+      res.status(404).json({ error: 'Repayment transaction not found.' });
+      return;
+    }
+    if (rep.status !== 'SUCCESS') {
+      res.status(400).json({ error: 'Only successful repayments can be verified.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    db.prepare('UPDATE repayments SET verified_by = ?, verified_at = ? WHERE id = ?').run(req.user!.sub, now, rep.id);
+    const updated = getEnrichedRepayments('WHERE r.id = ?', [rep.id])[0];
+    res.json({ repayment: updated });
+  });
+
+  // ---------------- REPAYMENT SCHEDULES & REMINDERS ----------------
+  app.get('/api/repayment-schedules', requireAuth, (req: AuthenticatedRequest, res) => {
+    const schedules =
+      req.user!.role === 'borrower'
+        ? getEnrichedSchedules('WHERE s.borrower_id = ?', [req.user!.sub])
+        : getEnrichedSchedules();
+    res.json({ schedules, providerStatus: getNotificationProviderStatus() });
+  });
+
+  app.post('/api/repayment-schedules', requireAuth, requireRole(['lender', 'admin']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const loanId = String(req.body.loanId || '').trim();
+      const amount = Math.round(Number(req.body.amount));
+      const dueDate = String(req.body.dueDate || '').trim().slice(0, 10);
+      const frequency = String(req.body.frequency || 'Monthly').trim();
+      const allowedFrequencies = ['Monthly', 'Bi-Weekly', 'Quarterly', 'One-Time'];
+
+      if (!loanId || !Number.isFinite(amount) || amount <= 0) {
+        res.status(400).json({ error: 'Valid loanId and positive installment amount are required.' });
+        return;
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
+        res.status(400).json({ error: 'dueDate must be a valid YYYY-MM-DD calendar date.' });
+        return;
+      }
+      const safeFreq = allowedFrequencies.includes(frequency) ? frequency : 'Monthly';
+
+      const loanRow = db.prepare('SELECT * FROM loans WHERE id = ?').get(loanId) as any;
+      if (!loanRow) {
+        res.status(404).json({ error: 'Loan not found.' });
+        return;
+      }
+      if (!['Approved', 'Disbursed'].includes(loanRow.status)) {
+        res.status(400).json({ error: `Cannot schedule repayments on a ${loanRow.status} loan.` });
+        return;
+      }
+
+      const reminderDate = computeReminderDate(dueDate);
+      const today = new Date().toISOString().slice(0, 10);
+      const status = dueDate < today ? 'Overdue' : 'Upcoming';
+      const maxInstRow = db
+        .prepare('SELECT COALESCE(MAX(installment_number), 0) as maxNum FROM repayment_schedules WHERE loan_id = ?')
+        .get(loanId) as { maxNum: number };
+      const installmentNumber = Number(maxInstRow?.maxNum || 0) + 1;
+      const schId = `SCH-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
+      const now = new Date().toISOString();
+
+      db.prepare(
+        `INSERT INTO repayment_schedules (
+          id, loan_id, borrower_id, installment_number, amount, due_date, reminder_date,
+          frequency, status, paid_amount, paid_at, reminder_sent_for_due_date, overdue_sent_for_due_date,
+          created_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', '', ?, ?, ?)`
+      ).run(
+        schId,
+        loanId,
+        loanRow.borrower_id,
+        installmentNumber,
+        amount,
+        dueDate,
+        reminderDate,
+        safeFreq,
+        status,
+        req.user!.sub,
+        now,
+        now
+      );
+
+      await appendLedgerBlock({
+        loanId,
+        eventType: 'REPAYMENT_SCHEDULE_UPDATED',
+        actorDid: req.user!.did,
+        payload: {
+          action: 'CREATED',
+          scheduleId: schId,
+          installmentNumber,
+          amount,
+          dueDate,
+          reminderDate,
+          frequency: safeFreq,
+        },
+      });
+
+      const dueLong = formatLongDate(dueDate);
+      const reminderLong = formatLongDate(reminderDate);
+      await dispatchMultiChannelNotification({
+        userId: loanRow.borrower_id,
+        loanId,
+        scheduleId: schId,
+        triggerType: 'SCHEDULE_UPDATED',
+        title: `Repayment Date Scheduled (${loanId})`,
+        message: `Installment #${installmentNumber} of ₹${amount.toLocaleString('en-IN')} is scheduled for ${dueLong}. Automatic reminder scheduled for ${reminderLong} (3 days prior).`,
+        emailSubject: `FinTrust Repayment Schedule Updated – ${loanId}`,
+        smsBody: `FinTrust Schedule: INR ${amount.toLocaleString('en-IN')} for ${loanId} due ${dueLong}. Reminder set for ${reminderLong}.`,
+        type: 'info',
+        repaymentAmount: amount,
+        dueDate,
+        notificationDate: now.slice(0, 10),
+        dedupeKey: `SCH_CREATED:${schId}:${dueDate}`,
+      });
+
+      // Immediately process 3-day reminder / overdue notifications if dueDate is already within window
+      const reminderSweep = await processDueRepaymentNotifications();
+      const created = getEnrichedSchedules('WHERE s.id = ?', [schId])[0];
+      res.status(201).json({ schedule: created, reminderSweep });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to create repayment schedule.' });
+    }
+  });
+
+  app.put('/api/repayment-schedules/:id', requireAuth, requireRole(['lender', 'admin']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const existing = db.prepare('SELECT * FROM repayment_schedules WHERE id = ?').get(req.params.id) as any;
+      if (!existing) {
+        res.status(404).json({ error: 'Repayment schedule not found.' });
+        return;
+      }
+      if (existing.status === 'Paid') {
+        res.status(400).json({ error: 'Paid installments cannot be rescheduled.' });
+        return;
+      }
+
+      const amount = req.body.amount !== undefined ? Math.round(Number(req.body.amount)) : Number(existing.amount);
+      const dueDate = req.body.dueDate ? String(req.body.dueDate).trim().slice(0, 10) : existing.due_date;
+      const frequency = req.body.frequency ? String(req.body.frequency).trim() : existing.frequency;
+
+      if (!Number.isFinite(amount) || amount <= 0) {
+        res.status(400).json({ error: 'Installment amount must be greater than zero.' });
+        return;
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
+        res.status(400).json({ error: 'dueDate must be a valid YYYY-MM-DD date.' });
+        return;
+      }
+
+      const reminderDate = computeReminderDate(dueDate);
+      const today = new Date().toISOString().slice(0, 10);
+      const nextStatus = dueDate < today ? 'Overdue' : 'Upcoming';
+      const dueDateChanged = dueDate !== existing.due_date;
+      const now = new Date().toISOString();
+
+      db.prepare(
+        `UPDATE repayment_schedules
+         SET amount = ?, due_date = ?, reminder_date = ?, frequency = ?, status = ?,
+             reminder_sent_for_due_date = ?, overdue_sent_for_due_date = ?, updated_at = ?
+         WHERE id = ?`
+      ).run(
+        amount,
+        dueDate,
+        reminderDate,
+        frequency,
+        nextStatus,
+        dueDateChanged ? '' : existing.reminder_sent_for_due_date,
+        dueDateChanged ? '' : existing.overdue_sent_for_due_date,
+        now,
+        existing.id
+      );
+
+      await appendLedgerBlock({
+        loanId: existing.loan_id,
+        eventType: 'REPAYMENT_SCHEDULE_UPDATED',
+        actorDid: req.user!.did,
+        payload: {
+          action: 'RESCHEDULED',
+          scheduleId: existing.id,
+          previousDueDate: existing.due_date,
+          dueDate,
+          reminderDate,
+          amount,
+          frequency,
+        },
+      });
+
+      const dueLong = formatLongDate(dueDate);
+      const reminderLong = formatLongDate(reminderDate);
+      await dispatchMultiChannelNotification({
+        userId: existing.borrower_id,
+        loanId: existing.loan_id,
+        scheduleId: existing.id,
+        triggerType: 'SCHEDULE_UPDATED',
+        title: `Repayment Date Updated (${existing.loan_id})`,
+        message: `Your scheduled repayment for ${existing.loan_id} is now ₹${amount.toLocaleString('en-IN')} due on ${dueLong}. Automatic 3-day reminder set for ${reminderLong}.`,
+        emailSubject: `FinTrust Repayment Date Updated – ${existing.loan_id}`,
+        smsBody: `FinTrust Update: ${existing.loan_id} repayment INR ${amount.toLocaleString('en-IN')} due ${dueLong}. Reminder ${reminderLong}.`,
+        type: 'info',
+        repaymentAmount: amount,
+        dueDate,
+        notificationDate: now.slice(0, 10),
+        dedupeKey: `SCH_UPDATED:${existing.id}:${dueDate}:${amount}`,
+      });
+
+      const reminderSweep = await processDueRepaymentNotifications();
+      const updated = getEnrichedSchedules('WHERE s.id = ?', [existing.id])[0];
+      res.json({ schedule: updated, reminderSweep });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to update repayment schedule.' });
+    }
+  });
+
+  // ---------------- PAYMENT RECEIPTS (PDF + EMAIL / SMS DISPATCH) ----------------
+  function findAuthorizedReceipt(req: AuthenticatedRequest, receiptKey: string): any | null {
+    const row = db
+      .prepare('SELECT * FROM payment_receipts WHERE id = ? OR receipt_number = ?')
+      .get(receiptKey, receiptKey) as any;
+    if (!row) return null;
+    if (req.user!.role === 'borrower' && row.borrower_id !== req.user!.sub) {
+      return 'FORBIDDEN';
+    }
+    return row;
+  }
+
+  async function loadOrRegenerateReceiptPdf(receiptRow: any): Promise<Buffer> {
+    const resolved = path.resolve(receiptRow.pdf_path || path.resolve(PAYMENT_RECEIPTS_DIR, `${receiptRow.receipt_number}.pdf`));
+    if (!resolved.startsWith(PAYMENT_RECEIPTS_DIR + path.sep)) {
+      throw new Error('Receipt path violates storage directory boundary.');
+    }
+    if (fs.existsSync(resolved)) {
+      return fs.readFileSync(resolved);
+    }
+    const loanRow = db.prepare('SELECT borrower_did, contract_address FROM loans WHERE id = ?').get(receiptRow.loan_id) as any;
+    const buf = await generatePaymentReceiptPdf({
+      receiptNumber: receiptRow.receipt_number,
+      repaymentId: receiptRow.repayment_id,
+      loanId: receiptRow.loan_id,
+      borrowerId: receiptRow.borrower_id,
+      borrowerName: receiptRow.borrower_name,
+      borrowerDid: loanRow?.borrower_did || '',
+      amountPaid: Number(receiptRow.amount_paid),
+      previousBalance: Number(receiptRow.previous_balance),
+      remainingBalance: Number(receiptRow.remaining_balance),
+      paymentStatus: receiptRow.payment_status,
+      paymentMethod: receiptRow.payment_method,
+      paidAt: receiptRow.generated_at,
+      contractTxHash: receiptRow.contract_tx_hash,
+      ledgerTxId: receiptRow.ledger_tx_id,
+      contractAddress: loanRow?.contract_address || smartContractEngine.getArtifact().contractAddress,
+    });
+    fs.writeFileSync(resolved, buf);
+    return buf;
+  }
+
+  app.get('/api/receipts', requireAuth, (req: AuthenticatedRequest, res) => {
+    const receipts =
+      req.user!.role === 'borrower'
+        ? db.prepare('SELECT * FROM payment_receipts WHERE borrower_id = ? ORDER BY generated_at DESC').all(req.user!.sub)
+        : db.prepare('SELECT * FROM payment_receipts ORDER BY generated_at DESC').all();
+    res.json({ receipts, providerStatus: getNotificationProviderStatus() });
+  });
+
+  app.get('/api/receipts/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const found = findAuthorizedReceipt(req, req.params.id);
+    if (!found) {
+      res.status(404).json({ error: 'Payment receipt not found.' });
+      return;
+    }
+    if (found === 'FORBIDDEN') {
+      res.status(403).json({ error: 'You can only view your own payment receipts.' });
+      return;
+    }
+    res.json({ receipt: found, providerStatus: getNotificationProviderStatus() });
+  });
+
+  app.get('/api/receipts/:id/pdf', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const found = findAuthorizedReceipt(req, req.params.id);
+      if (!found) {
+        res.status(404).json({ error: 'Payment receipt not found.' });
+        return;
+      }
+      if (found === 'FORBIDDEN') {
+        res.status(403).json({ error: 'You can only access your own payment receipts.' });
+        return;
+      }
+      const pdfBuffer = await loadOrRegenerateReceiptPdf(found);
+      const isDownload = req.query.download === '1';
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader(
+        'Content-Disposition',
+        `${isDownload ? 'attachment' : 'inline'}; filename="${found.receipt_number}.pdf"`
+      );
+      res.send(pdfBuffer);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Unable to load payment receipt PDF.' });
+    }
+  });
+
+  app.post('/api/receipts/:id/send', requireAuth, requireRole(['borrower', 'lender', 'admin']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const found = findAuthorizedReceipt(req, req.params.id);
+      if (!found) {
+        res.status(404).json({ error: 'Payment receipt not found.' });
+        return;
+      }
+      if (found === 'FORBIDDEN') {
+        res.status(403).json({ error: 'You can only dispatch your own payment receipts.' });
+        return;
+      }
+      const channel = String(req.body.channel || 'both').toLowerCase();
+      const sendEmail = channel === 'email' || channel === 'both';
+      const sendSms = channel === 'sms' || channel === 'both';
+      if (!sendEmail && !sendSms) {
+        res.status(400).json({ error: 'Channel must be email, sms, or both.' });
+        return;
+      }
+
+      const pdfBuffer = await loadOrRegenerateReceiptPdf(found);
+      const amt = Math.round(Number(found.amount_paid)).toLocaleString('en-IN');
+      const bal = Math.round(Number(found.remaining_balance)).toLocaleString('en-IN');
+      const dispatch = await dispatchMultiChannelNotification({
+        userId: found.borrower_id,
+        loanId: found.loan_id,
+        receiptId: found.id,
+        triggerType: 'RECEIPT',
+        title: `Payment Receipt ${found.receipt_number}`,
+        message: `FinTrust Payment Receipt ${found.receipt_number} for Loan ${found.loan_id}: Paid ₹${amt} via ${found.payment_method}. Remaining balance: ₹${bal}. Tx ID: ${found.repayment_id}.`,
+        emailSubject: `FinTrust Payment Receipt ${found.receipt_number} (${found.loan_id})`,
+        smsBody: `FinTrust Receipt ${found.receipt_number}: INR ${amt} paid for ${found.loan_id}. Remaining balance INR ${bal}.`,
+        repaymentAmount: Number(found.amount_paid),
+        notificationDate: new Date().toISOString().slice(0, 10),
+        channels: { inApp: false, email: sendEmail, sms: sendSms },
+        attachment: {
+          filename: `${found.receipt_number}.pdf`,
+          content: pdfBuffer,
+          contentType: 'application/pdf',
+        },
+      });
+
+      res.json({
+        receipt: found,
+        deliveries: dispatch.deliveries,
+        providerStatus: getNotificationProviderStatus(),
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to dispatch receipt notification.' });
+    }
+  });
+
+  // ---------------- NOTIFICATIONS & DUE REMINDER ENGINE ----------------
+  app.get('/api/notifications/provider-status', requireAuth, (_req, res) => {
+    res.json({ providerStatus: getNotificationProviderStatus() });
+  });
+
+  app.get('/api/notifications', requireAuth, (req: AuthenticatedRequest, res) => {
+    const notifications = db
+      .prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 50')
+      .all(req.user!.sub);
+    const deliveryLogs =
+      req.user!.role === 'borrower'
+        ? db
+            .prepare('SELECT * FROM notification_delivery_logs WHERE user_id = ? ORDER BY created_at DESC LIMIT 50')
+            .all(req.user!.sub)
+        : db
+            .prepare('SELECT * FROM notification_delivery_logs ORDER BY created_at DESC LIMIT 120')
+            .all();
+    res.json({
+      notifications,
+      deliveryLogs,
+      providerStatus: getNotificationProviderStatus(),
+    });
+  });
+
+  app.post('/api/notifications/process-due', requireAuth, requireRole(['lender', 'admin']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const refDateRaw = req.body?.referenceDate ? String(req.body.referenceDate).trim().slice(0, 10) : undefined;
+      if (refDateRaw && !/^\d{4}-\d{2}-\d{2}$/.test(refDateRaw)) {
+        res.status(400).json({ error: 'referenceDate must be YYYY-MM-DD format.' });
+        return;
+      }
+      const result = await processDueRepaymentNotifications(refDateRaw);
+      res.json({ ...result, providerStatus: getNotificationProviderStatus() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to process due repayment notifications.' });
+    }
   });
 
   // ---------------- SMART CONTRACT INSPECTOR & SUITE ----------------
@@ -2368,7 +3415,7 @@ async function startServer() {
     res.json({ artifact, executions });
   });
 
-  app.post('/api/smart-contract/verify-suite', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/smart-contract/verify-suite', requireAuth, requireRole(['borrower', 'lender', 'admin']), (req: AuthenticatedRequest, res) => {
     const receipts = smartContractEngine.runInvariantVerificationSuite(req.user!.walletAddress);
     for (const r of receipts) {
       saveContractReceipt(r);
@@ -2415,7 +3462,7 @@ async function startServer() {
     res.json({ verification });
   });
 
-  app.post('/api/blockchain/tamper-demo', requireAuth, requireRole(['admin']), (req, res) => {
+  app.post('/api/blockchain/tamper-demo', requireAuth, requireRole(['lender', 'admin']), (req, res) => {
     const txId = typeof req.body.txId === 'string' ? req.body.txId.trim() : '';
     const tamperedValue = typeof req.body.tamperedValue === 'string' ? req.body.tamperedValue.trim() : '';
     if (!txId || !tamperedValue) {
@@ -2438,7 +3485,7 @@ async function startServer() {
     res.json({ message: `Block ${txId} payload modified in database without hash update.` });
   });
 
-  app.post('/api/blockchain/restore-demo', requireAuth, requireRole(['admin']), (req, res) => {
+  app.post('/api/blockchain/restore-demo', requireAuth, requireRole(['lender', 'admin']), (req, res) => {
     const txId = typeof req.body.txId === 'string' ? req.body.txId.trim() : '';
     if (txId) {
       db.prepare('UPDATE ledger_blocks SET payload_json = original_payload_json WHERE tx_id = ?').run(txId);
@@ -2470,7 +3517,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/ipfs/generate-agreement', requireAuth, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/ipfs/generate-agreement', requireAuth, requireRole(['borrower', 'lender', 'admin']), async (req: AuthenticatedRequest, res) => {
     try {
       const loanId = typeof req.body.loanId === 'string' ? req.body.loanId.trim() : '';
       const loanRow = db.prepare('SELECT * FROM loans WHERE id = ?').get(loanId) as any;
@@ -2546,29 +3593,33 @@ async function startServer() {
         borrowerSignatureBuffer,
         borrowerSignatureId: borrowerSigRow.id,
         borrowerSignatureStatus: borrowerSigRow.status,
-        borrowerSignatureTimestamp: borrowerSigRow.verified_at || borrowerSigRow.uploaded_at,
-        borrowerSignatureDigest: borrowerSigRow.signature_digest_hex || borrowerSigRow.sha256_hex,
+        borrowerSignatureSha256: borrowerSigRow.sha256_hex,
+        borrowerConsentTimestamp: borrowerSigRow.consent_timestamp || borrowerSigRow.verified_at || borrowerSigRow.uploaded_at,
+        borrowerConsentStatement: borrowerSigRow.consent_statement || '',
         lenderSignatureBuffer,
         lenderSignatureId,
       });
 
       const fileName = `${loanRow.id}-agreement.pdf`;
-      const ipfsRes = await storeToIpfs(pdfBuffer, fileName);
+      const ipfsRes = await storeToIpfs(pdfBuffer, fileName, 'application/pdf');
       const docId = `DOC-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
 
       db.prepare(
         `INSERT INTO ipfs_documents (
-          id, cid, loan_id, file_name, doc_type, size_bytes, sha256_hex, storage_mode, gateway_url, uploaded_by_did, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          id, cid, loan_id, file_name, doc_type, mime_type, size_bytes, sha256_hex, storage_mode, external_verified, pinata_error, gateway_url, uploaded_by_did, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         docId,
         ipfsRes.cid,
         loanRow.id,
         fileName,
         'Generated Signed Loan Agreement PDF',
+        'application/pdf',
         ipfsRes.sizeBytes,
         ipfsRes.sha256Hex,
         ipfsRes.storageMode,
+        ipfsRes.externalVerified ? 1 : 0,
+        ipfsRes.pinataError || '',
         ipfsRes.gatewayUrl,
         req.user!.did,
         createdAt
@@ -2581,7 +3632,7 @@ async function startServer() {
         signatureId: borrowerSigRow.id,
         loanId: loanRow.id,
         action: 'APPLIED_TO_PDF',
-        details: `Borrower signature ${borrowerSigRow.id} embedded into confirmation PDF ${fileName} (CID=${ipfsRes.cid.slice(0, 16)}...).`,
+        details: `Borrower signature ${borrowerSigRow.id} embedded into confirmation PDF ${fileName} (CID=${ipfsRes.cid.slice(0, 16)}..., PDF_SHA256=${ipfsRes.sha256Hex.slice(0, 16)}...).`,
         actorId: req.user!.sub,
       });
 
@@ -2593,20 +3644,28 @@ async function startServer() {
           cid: ipfsRes.cid,
           fileName,
           sizeBytes: ipfsRes.sizeBytes,
+          pdfSha256: ipfsRes.sha256Hex,
           storageMode: ipfsRes.storageMode,
+          externalVerified: ipfsRes.externalVerified,
           borrowerSignatureId: borrowerSigRow.id,
           borrowerSignatureStatus: borrowerSigRow.status,
+          borrowerSignatureSha256: borrowerSigRow.sha256_hex,
         },
       });
 
       const docRow = db.prepare('SELECT * FROM ipfs_documents WHERE id = ?').get(docId);
-      res.status(201).json({ document: docRow, ledgerBlock });
+      res.status(201).json({
+        document: docRow,
+        ledgerBlock,
+        externalVerified: ipfsRes.externalVerified,
+        pinataError: ipfsRes.pinataError || '',
+      });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to generate and store agreement to IPFS.' });
     }
   });
 
-  app.post('/api/ipfs/upload', requireAuth, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/ipfs/upload', requireAuth, requireRole(['borrower', 'lender', 'admin']), async (req: AuthenticatedRequest, res) => {
     try {
       const loanId = typeof req.body.loanId === 'string' ? req.body.loanId.trim() : '';
       const rawName = typeof req.body.fileName === 'string' ? req.body.fileName.trim() : 'document.pdf';
@@ -2639,23 +3698,26 @@ async function startServer() {
       }
 
       const safeFileName = path.basename(rawName).replace(/[^a-zA-Z0-9._-]/g, '_') || 'loan-document.pdf';
-      const ipfsRes = await storeToIpfs(buffer, safeFileName);
+      const ipfsRes = await storeToIpfs(buffer, safeFileName, 'application/pdf');
       const docId = `DOC-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
       const createdAt = new Date().toISOString();
 
       db.prepare(
         `INSERT INTO ipfs_documents (
-          id, cid, loan_id, file_name, doc_type, size_bytes, sha256_hex, storage_mode, gateway_url, uploaded_by_did, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          id, cid, loan_id, file_name, doc_type, mime_type, size_bytes, sha256_hex, storage_mode, external_verified, pinata_error, gateway_url, uploaded_by_did, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         docId,
         ipfsRes.cid,
         loanId,
         safeFileName,
         'Uploaded PDF Document',
+        'application/pdf',
         ipfsRes.sizeBytes,
         ipfsRes.sha256Hex,
         ipfsRes.storageMode,
+        ipfsRes.externalVerified ? 1 : 0,
+        ipfsRes.pinataError || '',
         ipfsRes.gatewayUrl,
         req.user!.did,
         createdAt
@@ -2671,51 +3733,217 @@ async function startServer() {
           cid: ipfsRes.cid,
           fileName: safeFileName,
           sizeBytes: ipfsRes.sizeBytes,
+          sha256Hex: ipfsRes.sha256Hex,
           storageMode: ipfsRes.storageMode,
+          externalVerified: ipfsRes.externalVerified,
         },
       });
 
       const docRow = db.prepare('SELECT * FROM ipfs_documents WHERE id = ?').get(docId);
-      res.status(201).json({ document: docRow, ledgerBlock });
+      res.status(201).json({
+        document: docRow,
+        ledgerBlock,
+        externalVerified: ipfsRes.externalVerified,
+        pinataError: ipfsRes.pinataError || '',
+      });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'IPFS upload failed.' });
     }
   });
 
-  app.get('/api/ipfs/retrieve/:cid', requireAuth, (req, res) => {
+  app.get('/api/ipfs/retrieve/:cid', requireAuth, async (req, res) => {
     const cid = req.params.cid.replace(/[^a-zA-Z0-9]/g, '');
     const docMeta = db.prepare('SELECT * FROM ipfs_documents WHERE cid = ?').get(cid) as any;
-    const buffer = retrieveFromLocalIpfs(cid);
-    if (!buffer) {
-      res.status(404).json({ error: 'CID not found in IPFS blockstore.' });
+    const retrieved = await retrieveFromIpfsWithIntegrity(cid, docMeta?.sha256_hex, docMeta?.gateway_url);
+    if (!retrieved) {
+      res.status(404).json({ error: 'CID not found in local IPFS blockstore or external Pinata gateway.' });
+      return;
+    }
+    if (!retrieved.integrityMatches) {
+      res.status(409).json({ error: 'Retrieved IPFS payload failed SHA-256 content integrity check.' });
       return;
     }
 
     const fileName = docMeta?.file_name || `${cid}.pdf`;
-    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Type', docMeta?.mime_type || 'application/pdf');
     res.setHeader('Content-Disposition', `inline; filename="${fileName}"`);
     res.setHeader('X-IPFS-CID', cid);
-    res.send(buffer);
+    res.setHeader('X-IPFS-Source', retrieved.source);
+    res.setHeader('X-Content-SHA256', retrieved.computedSha256);
+    res.send(retrieved.buffer);
   });
 
-  app.get('/api/ipfs/inspect/:cid', requireAuth, (req, res) => {
+  app.get('/api/ipfs/inspect/:cid', requireAuth, async (req, res) => {
     const cid = req.params.cid.replace(/[^a-zA-Z0-9]/g, '');
     const docMeta = db.prepare('SELECT * FROM ipfs_documents WHERE cid = ?').get(cid) as any;
-    const buffer = retrieveFromLocalIpfs(cid);
-    if (!docMeta && !buffer) {
+    const retrieved = await retrieveFromIpfsWithIntegrity(cid, docMeta?.sha256_hex, docMeta?.gateway_url);
+    if (!docMeta && !retrieved) {
       res.status(404).json({ error: 'No document found matching that CID.' });
       return;
     }
+    const recomputedCid = retrieved ? computeIpfsCidV1(retrieved.buffer).cid : null;
     res.json({
       found: true,
       cid,
       metadata: docMeta || null,
-      verifiedBytes: buffer ? buffer.length : 0,
+      verifiedBytes: retrieved ? retrieved.buffer.length : 0,
+      computedSha256: retrieved?.computedSha256 || null,
+      computedRawCid: recomputedCid,
+      integrityMatches: retrieved ? retrieved.integrityMatches : false,
+      retrievalSource: retrieved?.source || 'unavailable',
+      externalVerified: Boolean(docMeta?.external_verified),
     });
   });
 
-  // ---------------- ADMIN / AUDITOR OVERVIEW ----------------
-  app.get('/api/admin/overview', requireAuth, requireRole(['admin']), (_req, res) => {
+  // ---------------- UNIFIED LENDER / ADMIN DASHBOARD API ----------------
+  app.get('/api/lender/overview', requireAuth, requireRole(['lender', 'admin']), (req: AuthenticatedRequest, res) => {
+    const loans = db.prepare('SELECT * FROM loans ORDER BY created_at DESC').all().map(formatLoanRow);
+    const borrowerRows = db
+      .prepare(`SELECT * FROM users WHERE role = 'borrower' ORDER BY created_at DESC`)
+      .all() as any[];
+
+    const profiles = db.prepare('SELECT * FROM user_profiles').all() as any[];
+    const profileMap = new Map(profiles.map((p) => [p.user_id, formatProfileRow(p)]));
+
+    const identities = db.prepare('SELECT * FROM identity_verifications').all() as any[];
+    const identityMap = new Map(identities.map((i) => [i.user_id, formatIdentityRow(i)]));
+
+    const sigRows = db.prepare('SELECT * FROM user_signatures').all() as any[];
+    const sigMap = new Map(sigRows.map((s) => [s.user_id, formatSignatureRow(s)]));
+
+    const allDocs = db.prepare('SELECT * FROM loan_documents ORDER BY uploaded_at DESC').all() as any[];
+    const repayments = getEnrichedRepayments();
+    const repaymentSchedules = getEnrichedSchedules();
+    const paymentReceipts = db
+      .prepare('SELECT * FROM payment_receipts ORDER BY generated_at DESC')
+      .all() as any[];
+    const notificationDeliveryLogs = db
+      .prepare('SELECT * FROM notification_delivery_logs ORDER BY created_at DESC LIMIT 120')
+      .all() as any[];
+    const providerStatus = getNotificationProviderStatus();
+    const contractExecutions = db
+      .prepare('SELECT * FROM contract_executions ORDER BY timestamp DESC')
+      .all() as any[];
+    const ipfsDocuments = db.prepare('SELECT * FROM ipfs_documents ORDER BY created_at DESC').all() as any[];
+    const notifications = db
+      .prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 50')
+      .all(req.user!.sub);
+
+    const blocksAsc = db.prepare('SELECT * FROM ledger_blocks ORDER BY block_index ASC').all() as any[];
+    const mappedBlocksAsc: LedgerBlock[] = blocksAsc.map((r) => ({
+      blockIndex: r.block_index,
+      txId: r.tx_id,
+      loanId: r.loan_id,
+      eventType: r.event_type,
+      actorDid: r.actor_did,
+      timestamp: r.timestamp,
+      payloadJson: r.payload_json,
+      previousHash: r.previous_hash,
+      currentHash: r.current_hash,
+      signature: r.signature,
+    }));
+    const verification = verifyLedgerChain(mappedBlocksAsc);
+
+    const userMap = new Map<string, any>();
+    for (const u of borrowerRows) {
+      userMap.set(u.id, sanitizeUserRow(u));
+    }
+
+    const borrowers = borrowerRows.map((u) => {
+      const userLoans = loans.filter((l) => l.borrowerId === u.id);
+      const userDocs = allDocs.filter((d) => d.user_id === u.id);
+      return {
+        ...sanitizeUserRow(u),
+        profile: profileMap.get(u.id) || null,
+        identity: identityMap.get(u.id) || null,
+        signature: sigMap.get(u.id) || null,
+        loanCount: userLoans.length,
+        activeLoanCount: userLoans.filter((l) => l.status === 'Disbursed').length,
+        documentCount: userDocs.length,
+        verifiedDocCount: userDocs.filter((d) => d.status === 'Verified').length,
+        loans: userLoans,
+      };
+    });
+
+    const enrichedDocuments = allDocs.map((d) => {
+      const owner = userMap.get(d.user_id);
+      return {
+        ...d,
+        borrowerName: owner?.fullName || 'Unknown Borrower',
+        borrowerEmail: owner?.email || '',
+        borrowerDid: owner?.did || '',
+      };
+    });
+
+    const signatureAuditEvents = db
+      .prepare('SELECT * FROM signature_audit_events ORDER BY timestamp DESC LIMIT 100')
+      .all() as any[];
+
+    const signatures = sigRows.map((s) => {
+      const owner = userMap.get(s.user_id);
+      const borrowerLoans = loans.filter((l) => l.borrowerId === s.user_id);
+      return {
+        ...formatSignatureRow(s)!,
+        borrowerName: owner?.fullName || 'Unknown User',
+        borrowerEmail: owner?.email || '',
+        borrowerDid: owner?.did || '',
+        associatedLoans: borrowerLoans.map((l) => ({
+          id: l.id,
+          status: l.status,
+          requestedAmount: l.requestedAmount,
+          ipfsCid: l.ipfsCid,
+        })),
+      };
+    });
+
+    const failedRepayments = contractExecutions.filter(
+      (c) => c.method_name === 'recordRepayment' && c.status === 'REVERTED'
+    );
+
+    const stats = {
+      totalBorrowers: borrowers.length,
+      totalApplications: loans.length,
+      pendingApplications: loans.filter((l) => l.status === 'Pending').length,
+      approvedApplications: loans.filter((l) => ['Approved', 'Disbursed', 'Repaid'].includes(l.status)).length,
+      rejectedApplications: loans.filter((l) => l.status === 'Rejected').length,
+      totalRequestedAmount: loans.reduce((sum, l) => sum + Number(l.requestedAmount || 0), 0),
+      totalApprovedAmount: loans
+        .filter((l) => ['Approved', 'Disbursed', 'Repaid'].includes(l.status))
+        .reduce((sum, l) => sum + Number(l.requestedAmount || 0), 0),
+      highRiskApplications: loans.filter((l) => l.riskCategory === 'High Risk').length,
+      activeLoans: loans.filter((l) => l.status === 'Disbursed').length,
+      completedLoans: loans.filter((l) => l.status === 'Repaid').length,
+      pendingRepayments: loans.filter((l) => l.status === 'Disbursed' && l.outstandingBalance > 0).length,
+      totalOutstandingBalance: loans
+        .filter((l) => l.status === 'Disbursed')
+        .reduce((sum, l) => sum + Number(l.outstandingBalance || 0), 0),
+    };
+
+    res.json({
+      stats,
+      loans,
+      borrowers,
+      documents: enrichedDocuments,
+      signatures,
+      signatureAuditEvents,
+      repayments,
+      repaymentSchedules,
+      paymentReceipts,
+      notificationDeliveryLogs,
+      providerStatus,
+      failedRepayments,
+      ipfsDocuments,
+      contractExecutions,
+      contractArtifact: smartContractEngine.getArtifact(),
+      ledgerBlocks: [...mappedBlocksAsc].reverse(),
+      verification,
+      notifications,
+      mlReport: creditRiskModel.getEvaluationReport(),
+    });
+  });
+
+  // Backwards-compatible alias for Lender/Admin
+  app.get('/api/admin/overview', requireAuth, requireRole(['lender', 'admin']), (_req, res) => {
     const users = db.prepare('SELECT * FROM users ORDER BY created_at DESC').all().map(sanitizeUserRow);
     const loans = db.prepare('SELECT * FROM loans ORDER BY created_at DESC').all().map(formatLoanRow);
     const blocksRows = db.prepare('SELECT * FROM ledger_blocks ORDER BY block_index ASC').all() as any[];
@@ -2746,6 +3974,805 @@ async function startServer() {
       contractExecutions,
       recentTimeline: [...blocks].reverse().slice(0, 20),
     });
+  });
+
+  // ---------------- AUDITOR READ-ONLY & CRYPTOGRAPHIC AUDIT SUITE ----------------
+  function loadAllLedgerBlocksAsc(): { raw: any[]; blocks: LedgerBlock[] } {
+    const raw = db.prepare('SELECT * FROM ledger_blocks ORDER BY block_index ASC').all() as any[];
+    const blocks: LedgerBlock[] = raw.map((r) => ({
+      blockIndex: r.block_index,
+      txId: r.tx_id,
+      loanId: r.loan_id,
+      eventType: r.event_type,
+      actorDid: r.actor_did,
+      timestamp: r.timestamp,
+      payloadJson: r.payload_json,
+      previousHash: r.previous_hash,
+      currentHash: r.current_hash,
+      signature: r.signature,
+    }));
+    return { raw, blocks };
+  }
+
+  function buildLoanTimelineStages(loanId: string) {
+    const loanRow = db.prepare('SELECT * FROM loans WHERE id = ?').get(loanId) as any;
+    if (!loanRow) return null;
+    const borrowerRow = db.prepare('SELECT * FROM users WHERE id = ?').get(loanRow.borrower_id) as any;
+    const identityRow = db
+      .prepare('SELECT * FROM identity_verifications WHERE user_id = ?')
+      .get(loanRow.borrower_id) as any;
+    const blocks = db
+      .prepare('SELECT * FROM ledger_blocks WHERE loan_id = ? ORDER BY block_index ASC')
+      .all(loanId) as any[];
+    const regBlock = db
+      .prepare(
+        `SELECT * FROM ledger_blocks WHERE event_type = 'BORROWER_REGISTERED' AND actor_did = ? ORDER BY block_index ASC LIMIT 1`
+      )
+      .get(loanRow.borrower_did) as any;
+    const contractExecs = db
+      .prepare('SELECT * FROM contract_executions WHERE loan_id = ? ORDER BY timestamp ASC')
+      .all(loanId) as any[];
+    const repayments = db
+      .prepare('SELECT * FROM repayments WHERE loan_id = ? ORDER BY created_at ASC')
+      .all(loanId) as any[];
+    const ipfsDocs = db
+      .prepare('SELECT * FROM ipfs_documents WHERE loan_id = ? ORDER BY created_at ASC')
+      .all(loanId) as any[];
+
+    const findBlock = (type: string) => blocks.find((b) => b.event_type === type);
+    const appliedBlock = findBlock('LOAN_APPLIED');
+    const aiBlock = findBlock('AI_RISK_ASSESSED');
+    const approvedBlock = findBlock('LOAN_APPROVED');
+    const rejectedBlock = findBlock('LOAN_REJECTED');
+    const decisionBlock = approvedBlock || rejectedBlock;
+    const disbursedBlock = findBlock('LOAN_DISBURSED');
+    const repaymentBlocks = blocks.filter((b) => b.event_type === 'REPAYMENT_COMPLETED');
+    const isRejected = loanRow.status === 'Rejected';
+
+    const decisionExec = contractExecs.find(
+      (c) => ['approveLoan', 'rejectLoan', 'disburseLoan'].includes(c.method_name) && c.status === 'SUCCESS'
+    );
+    const disburseExec = contractExecs.find((c) => c.method_name === 'disburseLoan' && c.status === 'SUCCESS');
+
+    const stages = [
+      {
+        stageNumber: 1,
+        key: 'BORROWER_REGISTRATION',
+        title: 'Borrower Registration',
+        occurred: Boolean(borrowerRow),
+        status: borrowerRow ? 'COMPLETED' : 'PENDING',
+        timestamp: regBlock?.timestamp || borrowerRow?.created_at || null,
+        actorDid: loanRow.borrower_did,
+        txId: regBlock?.tx_id || null,
+        details: borrowerRow
+          ? `${borrowerRow.full_name} registered (${borrowerRow.email}) with DID ${loanRow.borrower_did}`
+          : 'Borrower registration pending',
+      },
+      {
+        stageNumber: 2,
+        key: 'IDENTITY_VERIFICATION',
+        title: 'Identity Verification',
+        occurred: borrowerRow?.identity_status === 'Verified',
+        status: borrowerRow?.identity_status === 'Verified' ? 'COMPLETED' : 'PENDING',
+        timestamp:
+          borrowerRow?.identity_status === 'Verified'
+            ? identityRow?.credential_timestamp || identityRow?.updated_at || borrowerRow?.updated_at || null
+            : null,
+        actorDid: loanRow.borrower_did,
+        txId: null,
+        details:
+          borrowerRow?.identity_status === 'Verified'
+            ? `Digital KYC verified (Ref: ${identityRow?.demo_aadhaar_ref || 'Verified'}, Name Match: ${identityRow?.name_match_status || 'Matched'})`
+            : `Identity verification status: ${borrowerRow?.identity_status || 'Not Started'}`,
+      },
+      {
+        stageNumber: 3,
+        key: 'LOAN_APPLICATION',
+        title: 'Loan Application',
+        occurred: Boolean(appliedBlock || loanRow),
+        status: 'COMPLETED',
+        timestamp: appliedBlock?.timestamp || loanRow.created_at,
+        actorDid: loanRow.borrower_did,
+        txId: appliedBlock?.tx_id || null,
+        details: `Requested ₹${Number(loanRow.requested_amount).toLocaleString('en-IN')} for ${loanRow.loan_tenure_months} months (${loanRow.purpose})`,
+      },
+      {
+        stageNumber: 4,
+        key: 'AI_RISK_ASSESSMENT',
+        title: 'AI Risk Assessment',
+        occurred: Boolean(aiBlock || loanRow.risk_category),
+        status: aiBlock || loanRow.risk_category ? 'COMPLETED' : 'PENDING',
+        timestamp: aiBlock?.timestamp || loanRow.created_at,
+        actorDid: aiBlock?.actor_did || 'did:fintrust:ml-engine:rf-v1',
+        txId: aiBlock?.tx_id || null,
+        details: `Random Forest scored as ${loanRow.risk_category}`,
+      },
+      {
+        stageNumber: 5,
+        key: 'LENDER_DECISION',
+        title: 'Lender Approval / Rejection',
+        occurred: Boolean(decisionBlock || ['Approved', 'Rejected', 'Disbursed', 'Repaid'].includes(loanRow.status)),
+        status: rejectedBlock || isRejected ? 'REJECTED' : decisionBlock || ['Approved', 'Disbursed', 'Repaid'].includes(loanRow.status) ? 'COMPLETED' : 'PENDING',
+        timestamp: decisionBlock?.timestamp || (loanRow.lender_id ? loanRow.updated_at : null),
+        actorDid: loanRow.lender_did || decisionBlock?.actor_did || null,
+        txId: decisionBlock?.tx_id || null,
+        details: decisionBlock || loanRow.lender_name
+          ? `${isRejected ? 'Rejected' : 'Approved'} by ${loanRow.lender_name || 'Lender'}: ${loanRow.decision_reason || ''}`
+          : 'Awaiting Lender/Admin underwriting decision',
+      },
+      {
+        stageNumber: 6,
+        key: 'SMART_CONTRACT_EXECUTION',
+        title: 'Smart Contract Execution',
+        occurred: Boolean(decisionExec),
+        status: decisionExec ? (isRejected ? 'REJECTED' : 'COMPLETED') : isRejected ? 'SKIPPED' : 'PENDING',
+        timestamp: decisionExec?.timestamp || null,
+        actorDid: decisionExec?.caller_address || null,
+        txId: decisionExec?.tx_hash || null,
+        details: decisionExec
+          ? `${decisionExec.method_name}() confirmed on FinTrustLoanManager.sol (Block #${decisionExec.block_number})`
+          : 'Smart contract approval/disbursement method not yet executed',
+      },
+      {
+        stageNumber: 7,
+        key: 'SIMULATED_DISBURSEMENT',
+        title: 'Simulated Disbursement',
+        occurred: Boolean(disbursedBlock || ['Disbursed', 'Repaid'].includes(loanRow.status)),
+        status:
+          disbursedBlock || ['Disbursed', 'Repaid'].includes(loanRow.status)
+            ? 'COMPLETED'
+            : isRejected
+              ? 'SKIPPED'
+              : 'PENDING',
+        timestamp: disbursedBlock?.timestamp || disburseExec?.timestamp || null,
+        actorDid: disbursedBlock?.actor_did || loanRow.lender_did || null,
+        txId: disbursedBlock?.tx_id || disburseExec?.tx_hash || null,
+        details:
+          disbursedBlock || ['Disbursed', 'Repaid'].includes(loanRow.status)
+            ? `Disbursed ₹${Number(loanRow.requested_amount).toLocaleString('en-IN')} to wallet ${loanRow.borrower_wallet}`
+            : isRejected
+              ? 'Not applicable (loan application was rejected)'
+              : 'Loan not yet disbursed',
+      },
+      {
+        stageNumber: 8,
+        key: 'REPAYMENT',
+        title: 'Repayment',
+        occurred: repayments.length > 0 || repaymentBlocks.length > 0,
+        status:
+          repayments.length > 0 || repaymentBlocks.length > 0
+            ? 'COMPLETED'
+            : isRejected
+              ? 'SKIPPED'
+              : 'PENDING',
+        timestamp: repayments.length > 0 ? repayments[repayments.length - 1].created_at : repaymentBlocks[0]?.timestamp || null,
+        actorDid: repaymentBlocks[0]?.actor_did || loanRow.borrower_did,
+        txId: repayments.length > 0 ? repayments[repayments.length - 1].ledger_tx_id : null,
+        details:
+          repayments.length > 0
+            ? `${repayments.length} repayment(s) recorded totaling ₹${Number(loanRow.total_repaid).toLocaleString('en-IN')}; remaining balance ₹${Number(loanRow.outstanding_balance).toLocaleString('en-IN')}`
+            : isRejected
+              ? 'Not applicable (loan rejected)'
+              : 'No repayments posted yet',
+      },
+      {
+        stageNumber: 9,
+        key: 'LOAN_COMPLETION',
+        title: 'Loan Completion',
+        occurred: loanRow.status === 'Repaid' && Number(loanRow.outstanding_balance) <= 0,
+        status:
+          loanRow.status === 'Repaid' && Number(loanRow.outstanding_balance) <= 0
+            ? 'COMPLETED'
+            : isRejected
+              ? 'SKIPPED'
+              : 'PENDING',
+        timestamp:
+          loanRow.status === 'Repaid' && Number(loanRow.outstanding_balance) <= 0 ? loanRow.updated_at : null,
+        actorDid: loanRow.borrower_did,
+        txId: loanRow.status === 'Repaid' && repayments.length > 0 ? repayments[repayments.length - 1].ledger_tx_id : null,
+        details:
+          loanRow.status === 'Repaid' && Number(loanRow.outstanding_balance) <= 0
+            ? `Loan fully settled (${ipfsDocs.length} IPFS document(s) anchored)`
+            : isRejected
+              ? 'Closed as Rejected'
+              : `Outstanding balance remaining: ₹${Number(loanRow.outstanding_balance).toLocaleString('en-IN')}`,
+      },
+    ];
+
+    return {
+      loan: formatLoanRow(loanRow),
+      stages,
+      completedStages: stages.filter((s) => s.occurred).length,
+      totalStages: stages.length,
+    };
+  }
+
+  app.get('/api/auditor/overview', requireAuth, requireRole(['auditor']), (_req: AuthenticatedRequest, res) => {
+    const { raw: rawBlocks, blocks } = loadAllLedgerBlocksAsc();
+    const verification = verifyLedgerChain(blocks);
+    const loans = db.prepare('SELECT * FROM loans ORDER BY created_at DESC').all().map(formatLoanRow);
+    const repayments = getEnrichedRepayments();
+    const repaymentSchedules = getEnrichedSchedules();
+    const paymentReceipts = db
+      .prepare('SELECT * FROM payment_receipts ORDER BY generated_at DESC')
+      .all() as any[];
+    const notificationDeliveryLogs = db
+      .prepare('SELECT * FROM notification_delivery_logs ORDER BY created_at DESC LIMIT 120')
+      .all() as any[];
+    const providerStatus = getNotificationProviderStatus();
+    const contractExecutions = db
+      .prepare('SELECT * FROM contract_executions ORDER BY timestamp DESC')
+      .all() as any[];
+    const ipfsDocuments = db.prepare('SELECT * FROM ipfs_documents ORDER BY created_at DESC').all() as any[];
+    const uploadedDocuments = db.prepare('SELECT * FROM loan_documents ORDER BY uploaded_at DESC').all() as any[];
+    const users = db.prepare('SELECT * FROM users ORDER BY created_at DESC').all() as any[];
+    const identities = db.prepare('SELECT * FROM identity_verifications').all() as any[];
+    const signatures = db.prepare('SELECT * FROM user_signatures').all() as any[];
+    const auditEvents = db
+      .prepare('SELECT * FROM auditor_audit_events ORDER BY timestamp DESC LIMIT 100')
+      .all() as any[];
+    const signatureAuditEvents = db
+      .prepare('SELECT * FROM signature_audit_events ORDER BY timestamp DESC LIMIT 80')
+      .all() as any[];
+    const biometricAuditEvents = db
+      .prepare('SELECT * FROM biometric_audit_events ORDER BY timestamp DESC LIMIT 80')
+      .all() as any[];
+    const documentAuditEvents = db
+      .prepare('SELECT * FROM document_audit_events ORDER BY timestamp DESC LIMIT 80')
+      .all() as any[];
+    const loginActivity = db
+      .prepare('SELECT * FROM login_activity ORDER BY timestamp DESC LIMIT 80')
+      .all() as any[];
+
+    const identityMap = new Map(identities.map((i) => [i.user_id, formatIdentityRow(i)]));
+    const sigMap = new Map(signatures.map((s) => [s.user_id, formatSignatureRow(s)]));
+
+    const identityAudit = users.map((u) => {
+      const sanitized = sanitizeUserRow(u);
+      const credVerification = verifyIdentityCredential(sanitized.credential);
+      return {
+        ...sanitized,
+        credentialVerification: credVerification,
+        kyc: identityMap.get(u.id) || null,
+        signature: sigMap.get(u.id) || null,
+      };
+    });
+
+    const systemActivityLogs = [
+      ...auditEvents.map((e) => ({
+        id: e.id,
+        category: 'AUDITOR',
+        eventType: e.event_type,
+        actor: e.actor_did,
+        targetId: e.loan_id || e.target_id || '-',
+        status: e.status,
+        summary: e.details_json,
+        timestamp: e.timestamp,
+      })),
+      ...notificationDeliveryLogs.map((e) => ({
+        id: e.id,
+        category: 'NOTIFICATION',
+        eventType: `${e.trigger_type}_${e.channel}`,
+        actor: e.user_id,
+        targetId: e.receipt_id || e.schedule_id || e.loan_id || '-',
+        status: e.status,
+        summary: `${e.channel} -> ${e.recipient || 'n/a'} (${e.provider}): ${e.payload_summary}`,
+        timestamp: e.created_at,
+      })),
+      ...signatureAuditEvents.map((e) => ({
+        id: e.id,
+        category: 'SIGNATURE',
+        eventType: e.action,
+        actor: e.actor_id,
+        targetId: e.loan_id || e.signature_id || e.user_id,
+        status: 'RECORDED',
+        summary: e.details,
+        timestamp: e.timestamp,
+      })),
+      ...biometricAuditEvents.map((e) => ({
+        id: e.id,
+        category: 'BIOMETRIC',
+        eventType: e.event_type,
+        actor: e.user_id,
+        targetId: e.credential_id || '-',
+        status: e.event_type.includes('FAIL') ? 'FAILED' : 'RECORDED',
+        summary: e.details,
+        timestamp: e.timestamp,
+      })),
+      ...documentAuditEvents.map((e) => ({
+        id: e.id,
+        category: 'DOCUMENT',
+        eventType: e.classification_result,
+        actor: e.user_id,
+        targetId: e.doc_id,
+        status: e.status,
+        summary: `${e.file_name}: ${e.reason}`,
+        timestamp: e.timestamp,
+      })),
+      ...loginActivity.map((e) => ({
+        id: e.id,
+        category: 'AUTH',
+        eventType: e.method,
+        actor: e.user_id,
+        targetId: '-',
+        status: e.status,
+        summary: e.device_label,
+        timestamp: e.timestamp,
+      })),
+    ]
+      .sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp)))
+      .slice(0, 180);
+
+    const sandboxFindingsCount = auditEvents.filter((e) => e.event_type === 'TAMPER_SANDBOX_TEST').length;
+    const tamperedProductionRows = rawBlocks.filter((r) => r.payload_json !== r.original_payload_json).length;
+
+    const stats = {
+      totalBlockchainRecords: blocks.length,
+      verifiedRecords: verification.verifiedCount,
+      failedVerificationRecords: verification.failedCount,
+      tamperedRecordsDetected: Math.max(tamperedProductionRows, verification.mismatches.length),
+      sandboxDetectionsLogged: sandboxFindingsCount,
+      totalLoanTransactions:
+        loans.length +
+        repayments.length +
+        contractExecutions.filter((c) => c.method_name === 'disburseLoan' && c.status === 'SUCCESS').length,
+      smartContractExecutions: contractExecutions.length,
+      successfulTransactions: contractExecutions.filter((c) => c.status === 'SUCCESS').length,
+      failedTransactions: contractExecutions.filter((c) => c.status === 'REVERTED').length,
+      documentsVerified: uploadedDocuments.filter((d) => d.status === 'Verified').length + ipfsDocuments.length,
+      pendingAuditActivities:
+        uploadedDocuments.filter((d) => ['Under Review', 'Uploaded'].includes(d.status)).length +
+        loans.filter((l) => l.status === 'Pending').length,
+    };
+
+    res.json({
+      stats,
+      ledgerBlocks: [...blocks].reverse(),
+      verification,
+      loans,
+      repayments,
+      repaymentSchedules,
+      paymentReceipts,
+      notificationDeliveryLogs,
+      providerStatus,
+      contractExecutions,
+      contractArtifact: smartContractEngine.getArtifact(),
+      ipfsDocuments,
+      uploadedDocuments,
+      identityAudit,
+      auditEvents,
+      systemActivityLogs,
+    });
+  });
+
+  app.get('/api/auditor/loan-timeline/:loanId', requireAuth, requireRole(['auditor']), (req, res) => {
+    const timeline = buildLoanTimelineStages(String(req.params.loanId || '').trim());
+    if (!timeline) {
+      res.status(404).json({ error: 'Loan not found.' });
+      return;
+    }
+    res.json(timeline);
+  });
+
+  app.post('/api/auditor/verify-ledger', requireAuth, requireRole(['auditor']), (req: AuthenticatedRequest, res) => {
+    const { blocks } = loadAllLedgerBlocksAsc();
+    const verification = verifyLedgerChain(blocks);
+    const auditEvent = recordAuditorEvent({
+      actorId: req.user!.sub,
+      actorDid: req.user!.did,
+      eventType: 'LEDGER_VERIFICATION_RUN',
+      status: verification.valid ? 'VERIFIED' : 'MISMATCH_FOUND',
+      details: {
+        checkedBlocks: verification.checkedBlocks,
+        verifiedCount: verification.verifiedCount,
+        failedCount: verification.failedCount,
+        headHash: verification.headHash,
+      },
+    });
+    res.json({ verification, auditEvent });
+  });
+
+  // Controlled Non-Destructive Tamper Detection Sandbox (never mutates production ledger_blocks!)
+  app.post('/api/auditor/tamper-sandbox', requireAuth, requireRole(['auditor']), (req: AuthenticatedRequest, res) => {
+    const { blocks } = loadAllLedgerBlocksAsc();
+    if (blocks.length === 0) {
+      res.status(400).json({ error: 'No blockchain blocks exist to test.' });
+      return;
+    }
+
+    const requestedTxId = typeof req.body.txId === 'string' ? req.body.txId.trim() : '';
+    const tamperedValue =
+      typeof req.body.tamperedValue === 'string' && req.body.tamperedValue.trim()
+        ? req.body.tamperedValue.trim().slice(0, 180)
+        : 'ALTERED_SANDBOX_AMOUNT_999999';
+
+    const targetIndex = requestedTxId
+      ? blocks.findIndex((b) => b.txId === requestedTxId)
+      : blocks.length - 1;
+    const resolvedIdx = targetIndex >= 0 ? targetIndex : blocks.length - 1;
+
+    // Clone blocks in memory — production database table ledger_blocks is NEVER modified
+    const clonedBlocks: LedgerBlock[] = blocks.map((b) => ({ ...b }));
+    const originalBlock = { ...blocks[resolvedIdx] };
+    let parsedPayload: Record<string, unknown> = {};
+    try {
+      parsedPayload = JSON.parse(originalBlock.payloadJson);
+    } catch {
+      parsedPayload = { raw: originalBlock.payloadJson };
+    }
+
+    clonedBlocks[resolvedIdx].payloadJson = JSON.stringify({
+      ...parsedPayload,
+      sandboxTamperedValue: tamperedValue,
+    });
+
+    const sandboxVerification = verifyLedgerChain(clonedBlocks);
+    const productionVerification = verifyLedgerChain(blocks);
+
+    const auditEvent = recordAuditorEvent({
+      actorId: req.user!.sub,
+      actorDid: req.user!.did,
+      eventType: 'TAMPER_SANDBOX_TEST',
+      loanId: originalBlock.loanId,
+      targetId: originalBlock.txId,
+      status: sandboxVerification.valid ? 'NO_MISMATCH' : 'TAMPER_DETECTED',
+      details: {
+        txId: originalBlock.txId,
+        blockIndex: originalBlock.blockIndex,
+        tamperedValue,
+        mismatchesDetected: sandboxVerification.mismatches.length,
+        productionIntact: productionVerification.valid,
+      },
+    });
+
+    res.json({
+      targetTxId: originalBlock.txId,
+      targetBlockIndex: originalBlock.blockIndex,
+      originalBlock,
+      mutatedTestBlock: clonedBlocks[resolvedIdx],
+      sandboxVerification,
+      productionVerification,
+      productionIntact: productionVerification.valid,
+      auditEvent,
+    });
+  });
+
+  app.post('/api/auditor/verify-document/:docId', requireAuth, requireRole(['auditor']), async (req: AuthenticatedRequest, res) => {
+    const docId = String(req.params.docId || '').trim();
+    const now = new Date().toISOString();
+
+    const ipfsDoc = db
+      .prepare('SELECT * FROM ipfs_documents WHERE id = ? OR cid = ?')
+      .get(docId, docId) as any;
+
+    if (ipfsDoc) {
+      const retrieved = await retrieveFromIpfsWithIntegrity(ipfsDoc.cid, ipfsDoc.sha256_hex, ipfsDoc.gateway_url);
+      const recomputedCid = retrieved ? computeIpfsCidV1(retrieved.buffer).cid : null;
+      const matches = Boolean(retrieved && retrieved.integrityMatches && recomputedCid === ipfsDoc.cid);
+
+      recordAuditorEvent({
+        actorId: req.user!.sub,
+        actorDid: req.user!.did,
+        eventType: 'DOCUMENT_INTEGRITY_CHECK',
+        loanId: ipfsDoc.loan_id,
+        targetId: ipfsDoc.id,
+        status: matches ? 'MATCHED' : 'FAILED',
+        details: {
+          cid: ipfsDoc.cid,
+          fileName: ipfsDoc.file_name,
+          savedSha256: ipfsDoc.sha256_hex,
+          computedSha256: retrieved?.computedSha256 || null,
+          matches,
+        },
+      });
+
+      res.json({
+        verified: matches,
+        matches,
+        kind: 'ipfs',
+        docId: ipfsDoc.id,
+        loanId: ipfsDoc.loan_id,
+        fileName: ipfsDoc.file_name,
+        docType: ipfsDoc.doc_type,
+        savedSha256: ipfsDoc.sha256_hex,
+        computedSha256: retrieved?.computedSha256 || null,
+        savedCid: ipfsDoc.cid,
+        computedCid: recomputedCid,
+        retrievalSource: retrieved?.source || 'missing',
+        checkedAt: now,
+      });
+      return;
+    }
+
+    const loanDoc = db.prepare('SELECT * FROM loan_documents WHERE id = ?').get(docId) as any;
+    if (!loanDoc) {
+      res.status(404).json({ error: 'Document record not found.' });
+      return;
+    }
+
+    const resolved = path.resolve(loanDoc.storage_path);
+    let computedSha256: string | null = null;
+    let computedCid: string | null = null;
+    if (resolved.startsWith(USER_DOCS_DIR + path.sep) && fs.existsSync(resolved)) {
+      const bytes = fs.readFileSync(resolved);
+      computedSha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+      if (loanDoc.ipfs_cid) {
+        computedCid = computeIpfsCidV1(bytes).cid;
+      }
+    }
+
+    const shaMatch = Boolean(computedSha256 && computedSha256 === loanDoc.sha256_hex);
+    const cidMatch = !loanDoc.ipfs_cid || computedCid === loanDoc.ipfs_cid;
+    const matches = shaMatch && cidMatch;
+
+    recordAuditorEvent({
+      actorId: req.user!.sub,
+      actorDid: req.user!.did,
+      eventType: 'DOCUMENT_INTEGRITY_CHECK',
+      loanId: loanDoc.loan_id,
+      targetId: loanDoc.id,
+      status: matches ? 'MATCHED' : 'FAILED',
+      details: {
+        fileName: loanDoc.file_name,
+        savedSha256: loanDoc.sha256_hex,
+        computedSha256,
+        matches,
+      },
+    });
+
+    res.json({
+      verified: matches,
+      matches,
+      kind: 'uploaded_document',
+      docId: loanDoc.id,
+      loanId: loanDoc.loan_id,
+      fileName: loanDoc.file_name,
+      docType: loanDoc.doc_type,
+      savedSha256: loanDoc.sha256_hex,
+      computedSha256,
+      savedCid: loanDoc.ipfs_cid || null,
+      computedCid,
+      retrievalSource: computedSha256 ? 'local-vault' : 'missing',
+      checkedAt: now,
+    });
+  });
+
+  app.post('/api/auditor/verify-receipt/:receiptId', requireAuth, requireRole(['auditor']), (req: AuthenticatedRequest, res) => {
+    const receipt = db
+      .prepare('SELECT * FROM payment_receipts WHERE id = ? OR receipt_number = ?')
+      .get(req.params.receiptId, req.params.receiptId) as any;
+    if (!receipt) {
+      res.status(404).json({ error: 'Payment receipt not found.' });
+      return;
+    }
+
+    const resolvedPath = path.resolve(receipt.pdf_path || path.resolve(PAYMENT_RECEIPTS_DIR, `${receipt.receipt_number}.pdf`));
+    let computedSha256: string | null = null;
+    let computedCid: string | null = null;
+    let matches = false;
+    let filePresent = false;
+
+    if (resolvedPath.startsWith(PAYMENT_RECEIPTS_DIR + path.sep) && fs.existsSync(resolvedPath)) {
+      filePresent = true;
+      const buf = fs.readFileSync(resolvedPath);
+      computedSha256 = crypto.createHash('sha256').update(buf).digest('hex');
+      computedCid = computeIpfsCidV1(buf).cid;
+      matches = computedSha256 === receipt.sha256_hex && (!receipt.ipfs_cid || computedCid === receipt.ipfs_cid);
+    }
+
+    const now = new Date().toISOString();
+    recordAuditorEvent({
+      actorId: req.user!.sub,
+      actorDid: req.user!.did,
+      eventType: 'RECEIPT_INTEGRITY_CHECK',
+      loanId: receipt.loan_id,
+      targetId: receipt.receipt_number,
+      status: matches ? 'VERIFIED' : 'MISMATCH',
+      details: {
+        receiptId: receipt.id,
+        receiptNumber: receipt.receipt_number,
+        savedSha256: receipt.sha256_hex,
+        computedSha256,
+        savedCid: receipt.ipfs_cid,
+        computedCid,
+        filePresent,
+        matches,
+      },
+    });
+
+    res.json({
+      verified: matches,
+      matches,
+      receiptId: receipt.id,
+      receiptNumber: receipt.receipt_number,
+      loanId: receipt.loan_id,
+      savedSha256: receipt.sha256_hex,
+      computedSha256,
+      savedCid: receipt.ipfs_cid,
+      computedCid,
+      filePresent,
+      checkedAt: now,
+    });
+  });
+
+  app.get('/api/auditor/report/:loanId', requireAuth, requireRole(['auditor']), (req: AuthenticatedRequest, res) => {
+    const requestedLoanId = String(req.params.loanId || 'ALL').trim();
+    const format = String(req.query.format || 'json').toLowerCase();
+    const download = req.query.download !== '0';
+    const auditTimestamp = new Date().toISOString();
+
+    const { blocks } = loadAllLedgerBlocksAsc();
+    const verification = verifyLedgerChain(blocks);
+    const allLoans = db.prepare('SELECT * FROM loans ORDER BY created_at DESC').all().map(formatLoanRow);
+    const targetLoans =
+      requestedLoanId === 'ALL' ? allLoans : allLoans.filter((l) => l.id === requestedLoanId);
+
+    if (requestedLoanId !== 'ALL' && targetLoans.length === 0) {
+      res.status(404).json({ error: 'Loan not found for audit report.' });
+      return;
+    }
+
+    const loanIds = targetLoans.map((l) => l.id);
+    const scopedBlocks =
+      requestedLoanId === 'ALL' ? blocks : blocks.filter((b) => b.loanId === requestedLoanId);
+    const contractExecutions = (
+      db.prepare('SELECT * FROM contract_executions ORDER BY timestamp DESC').all() as any[]
+    ).filter((c) => requestedLoanId === 'ALL' || loanIds.includes(c.loan_id));
+    const repayments = (
+      db.prepare('SELECT * FROM repayments ORDER BY created_at DESC').all() as any[]
+    ).filter((r) => requestedLoanId === 'ALL' || loanIds.includes(r.loan_id));
+    const ipfsDocuments = (
+      db.prepare('SELECT * FROM ipfs_documents ORDER BY created_at DESC').all() as any[]
+    ).filter((d) => requestedLoanId === 'ALL' || loanIds.includes(d.loan_id));
+    const uploadedDocuments = (
+      db.prepare('SELECT * FROM loan_documents ORDER BY uploaded_at DESC').all() as any[]
+    ).filter((d) => requestedLoanId === 'ALL' || (d.loan_id && loanIds.includes(d.loan_id)));
+    const tamperFindings = db
+      .prepare(
+        `SELECT * FROM auditor_audit_events WHERE event_type IN ('TAMPER_SANDBOX_TEST', 'LEDGER_VERIFICATION_RUN', 'DOCUMENT_INTEGRITY_CHECK') ORDER BY timestamp DESC LIMIT 40`
+      )
+      .all() as any[];
+
+    const reportPayload = {
+      reportId: `REP-AUD-${crypto.randomUUID().slice(0, 8).toUpperCase()}`,
+      loanId: requestedLoanId,
+      auditTimestamp,
+      auditor: {
+        id: req.user!.sub,
+        name: req.user!.fullName,
+        did: req.user!.did,
+      },
+      loanSummary: targetLoans,
+      transactionHistory: {
+        repayments,
+        ledgerTransactions: scopedBlocks,
+      },
+      blockchainVerificationResults: {
+        chainValid: verification.valid,
+        checkedBlocks: verification.checkedBlocks,
+        verifiedCount: verification.verifiedCount,
+        failedCount: verification.failedCount,
+        headHash: verification.headHash,
+        validatorAddress: verification.validatorAddress,
+        mismatches: verification.mismatches,
+        scopedBlockStatuses: verification.blockStatuses.filter(
+          (b) => requestedLoanId === 'ALL' || b.loanId === requestedLoanId
+        ),
+      },
+      smartContractExecutionHistory: contractExecutions,
+      documentIntegrityResults: {
+        ipfsDocuments: ipfsDocuments.map((d) => ({
+          id: d.id,
+          loanId: d.loan_id,
+          fileName: d.file_name,
+          cid: d.cid,
+          sha256: d.sha256_hex,
+          storageMode: d.storage_mode,
+        })),
+        uploadedDocuments: uploadedDocuments.map((d) => ({
+          id: d.id,
+          loanId: d.loan_id,
+          docType: d.doc_type,
+          fileName: d.file_name,
+          status: d.status,
+          sha256: d.sha256_hex,
+          ipfsCid: d.ipfs_cid,
+        })),
+      },
+      tamperDetectionFindings: tamperFindings.map((f) => ({
+        id: f.id,
+        eventType: f.event_type,
+        loanId: f.loan_id,
+        targetId: f.target_id,
+        status: f.status,
+        details: JSON.parse(f.details_json || '{}'),
+        timestamp: f.timestamp,
+      })),
+    };
+
+    recordAuditorEvent({
+      actorId: req.user!.sub,
+      actorDid: req.user!.did,
+      eventType: 'AUDIT_REPORT_DOWNLOADED',
+      loanId: requestedLoanId === 'ALL' ? null : requestedLoanId,
+      targetId: reportPayload.reportId,
+      status: 'GENERATED',
+      details: { format: format.toUpperCase(), loanCount: targetLoans.length },
+    });
+
+    if (format === 'pdf') {
+      const pdf = new PDFDocument({ size: 'A4', margin: 45 });
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader(
+        'Content-Disposition',
+        `${download ? 'attachment' : 'inline'}; filename="fintrust-audit-${requestedLoanId}.pdf"`
+      );
+      pdf.pipe(res);
+
+      pdf.rect(0, 0, pdf.page.width, 72).fill('#071326');
+      pdf.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(16).text('FINTRUST COMPLIANCE AUDIT REPORT', 45, 22);
+      pdf.font('Helvetica').fontSize(9.5).fillColor('#93C5FD').text(`Report ID: ${reportPayload.reportId}  |  Scope: ${requestedLoanId}  |  Generated: ${auditTimestamp}`, 45, 44);
+
+      let y = 92;
+      const writeSection = (title: string, lines: string[]) => {
+        if (y > 700) {
+          pdf.addPage();
+          y = 50;
+        }
+        pdf.fillColor('#0A1628').font('Helvetica-Bold').fontSize(11).text(title, 45, y);
+        y += 16;
+        pdf.font('Helvetica').fontSize(9).fillColor('#334155');
+        for (const line of lines) {
+          if (y > 750) {
+            pdf.addPage();
+            y = 50;
+          }
+          pdf.text(line, 45, y, { width: 505 });
+          y += 13;
+        }
+        y += 10;
+      };
+
+      writeSection('1. AUDITOR & SCOPE METADATA', [
+        `Auditor: ${req.user!.fullName} (${req.user!.did})`,
+        `Audit Timestamp: ${auditTimestamp}`,
+        `Loans Audited: ${targetLoans.length}`,
+        ...targetLoans.slice(0, 6).map((l) => `• ${l.id} | ${l.borrowerName} | Status: ${l.status} | Principal: INR ${l.requestedAmount} | Outstanding: INR ${l.outstandingBalance}`),
+      ]);
+
+      writeSection('2. BLOCKCHAIN VERIFICATION RESULTS', [
+        `Chain Integrity Valid: ${verification.valid ? 'YES (TAMPER-FREE)' : 'NO (MISMATCHES DETECTED)'}`,
+        `Blocks Checked: ${verification.checkedBlocks} | Verified: ${verification.verifiedCount} | Failed: ${verification.failedCount}`,
+        `Validator Signer: ${verification.validatorAddress}`,
+        `Head Hash: ${verification.headHash}`,
+      ]);
+
+      writeSection('3. SMART CONTRACT EXECUTION HISTORY', [
+        `Total Contract Calls in Scope: ${contractExecutions.length} (${contractExecutions.filter((c) => c.status === 'SUCCESS').length} SUCCESS / ${contractExecutions.filter((c) => c.status === 'REVERTED').length} REVERTED)`,
+        ...contractExecutions.slice(0, 10).map((c) => `• [${c.status}] ${c.method_name}(${c.loan_id}) Block #${c.block_number} Tx ${String(c.tx_hash).slice(0, 22)}... ${c.revert_reason ? '| Revert: ' + c.revert_reason : ''}`),
+      ]);
+
+      writeSection('4. TRANSACTION & REPAYMENT HISTORY', [
+        `Ledger Blocks in Scope: ${scopedBlocks.length} | Repayments: ${repayments.length}`,
+        ...repayments.slice(0, 8).map((r) => `• ${r.id} | Loan ${r.loan_id} | Paid: INR ${r.amount} | Balance: INR ${r.remaining_balance} | Tx: ${r.ledger_tx_id}`),
+      ]);
+
+      writeSection('5. DOCUMENT INTEGRITY & TAMPER DETECTION FINDINGS', [
+        `IPFS Anchored Docs: ${ipfsDocuments.length} | Uploaded Verification Docs: ${uploadedDocuments.length}`,
+        ...ipfsDocuments.slice(0, 6).map((d) => `• IPFS ${d.file_name} | CID: ${d.cid} | SHA256: ${String(d.sha256_hex).slice(0, 20)}...`),
+        `Logged Audit / Tamper Sandbox Checks: ${tamperFindings.length}`,
+        ...tamperFindings.slice(0, 6).map((f) => `• [${f.status}] ${f.event_type} (${f.target_id || f.loan_id || 'CHAIN'}) @ ${f.timestamp}`),
+      ]);
+
+      pdf.end();
+      return;
+    }
+
+    if (download) {
+      res.setHeader('Content-Type', 'application/json');
+      res.setHeader('Content-Disposition', `attachment; filename="fintrust-audit-${requestedLoanId}.json"`);
+    }
+    res.json(reportPayload);
   });
 
   // Vite dev / static production middleware

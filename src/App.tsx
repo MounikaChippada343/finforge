@@ -9,9 +9,10 @@ import { ProfileWizardPage } from './pages/ProfileWizardPage';
 import { IdentityVerificationPage } from './pages/IdentityVerificationPage';
 import { BorrowerDashboardPage, LoanApplicationPage, LoanRepaymentPage } from './pages/BorrowerPages';
 import { AiRiskAssessmentPage } from './pages/AiRiskPage';
-import { LenderDashboardPage, LoanReviewPage } from './pages/LenderPages';
 import { BlockchainExplorerPage, IpfsDocumentsPage, SmartContractPage } from './pages/TrustInfraPages';
-import { AdminDashboardPage, ProfileSettingsPage } from './pages/AdminAndProfilePages';
+import { ProfileSettingsPage } from './pages/AdminAndProfilePages';
+import { LenderAdminWorkspace } from './pages/LenderAdminWorkspace';
+import { AuditorWorkspace } from './pages/AuditorWorkspace';
 
 class AppErrorBoundary extends React.Component<
   { children: React.ReactNode },
@@ -88,7 +89,15 @@ function ToastStack() {
 }
 
 function FinTrustRouter() {
-  const { user, activeRoute } = useAuth();
+  const { user, authReady, activeRoute } = useAuth();
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-[#F5F8FC] flex items-center justify-center p-6">
+        <div className="text-sm font-medium text-slate-600">Verifying FinTrust session...</div>
+      </div>
+    );
+  }
 
   if (activeRoute === 'landing') return <LandingPage />;
   if (activeRoute === 'login') return <LoginPage />;
@@ -98,6 +107,16 @@ function FinTrustRouter() {
     return <LoginPage />;
   }
 
+  // Strictly route by authoritative backend DB role across the 3 completely separate dashboards:
+  if (user.role === 'auditor') {
+    return <AuditorWorkspace />;
+  }
+
+  if (user.role === 'lender' || user.role === 'admin') {
+    return <LenderAdminWorkspace />;
+  }
+
+  // Borrower Dashboard (preserved 100% unchanged)
   let page: React.ReactNode = null;
   switch (activeRoute) {
     case 'welcome-onboarding':
@@ -118,12 +137,6 @@ function FinTrustRouter() {
     case 'ai-risk':
       page = <AiRiskAssessmentPage />;
       break;
-    case 'lender-dashboard':
-      page = <LenderDashboardPage />;
-      break;
-    case 'lender-review':
-      page = <LoanReviewPage />;
-      break;
     case 'blockchain':
       page = <BlockchainExplorerPage />;
       break;
@@ -133,9 +146,6 @@ function FinTrustRouter() {
     case 'ipfs':
       page = <IpfsDocumentsPage />;
       break;
-    case 'admin-dashboard':
-      page = <AdminDashboardPage />;
-      break;
     case 'repay':
       page = <LoanRepaymentPage />;
       break;
@@ -143,7 +153,7 @@ function FinTrustRouter() {
       page = <ProfileSettingsPage />;
       break;
     default:
-      page = <LandingPage />;
+      page = user.profileStatus === 'INCOMPLETE' ? <WelcomeOnboardingPage /> : <BorrowerDashboardPage />;
   }
 
   return <WorkspaceLayout>{page}</WorkspaceLayout>;

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -7,6 +7,7 @@ import {
   ExternalLink,
   FileCheck2,
   FileSignature,
+  RefreshCw,
   Search,
   Send,
   XCircle,
@@ -43,19 +44,46 @@ export function LenderDashboardPage() {
   const [filter, setFilter] = useState<string>('ALL');
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
 
-  useEffect(() => {
-    Promise.all([
-      apiFetch<{ loans: LoanRecord[] }>('/api/loans'),
-      apiFetch<{ repayments: RepaymentRecord[] }>('/api/repayments'),
-    ])
-      .then(([loanRes, repRes]) => {
+  const loadPortfolio = useCallback(
+    async (silent = true) => {
+      if (!silent) setRefreshing(true);
+      try {
+        const [loanRes, repRes] = await Promise.all([
+          apiFetch<{ loans: LoanRecord[] }>('/api/loans'),
+          apiFetch<{ repayments: RepaymentRecord[] }>('/api/repayments'),
+        ]);
         setLoans(loanRes.loans);
         setRepayments(repRes.repayments);
-      })
-      .catch((err: any) => notify('error', err.message))
-      .finally(() => setLoading(false));
-  }, [apiFetch, notify]);
+      } catch (err: any) {
+        if (!silent) notify('error', err.message);
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [apiFetch, notify]
+  );
+
+  useEffect(() => {
+    void loadPortfolio(false);
+    const intervalId = window.setInterval(() => {
+      void loadPortfolio(true);
+    }, 8000);
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void loadPortfolio(true);
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [loadPortfolio]);
 
   const totalApps = loans.length;
   const pendingApps = loans.filter((l) => l.status === 'Pending').length;
@@ -92,14 +120,25 @@ export function LenderDashboardPage() {
             Inspect borrower cash-flow metrics, AI credit risk scores, smart-contract disbursements, and repayments.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => navigate('lender-review')}
-          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold whitespace-nowrap shrink-0"
-        >
-          <ClipboardCheck className="w-4 h-4" />
-          <span>Open Review Queue</span>
-        </button>
+        <div className="flex items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            disabled={refreshing}
+            onClick={() => void loadPortfolio(false)}
+            className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold whitespace-nowrap"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+            <span>{refreshing ? 'Syncing...' : 'Refresh'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate('lender-review')}
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold whitespace-nowrap"
+          >
+            <ClipboardCheck className="w-4 h-4" />
+            <span>Open Review Queue</span>
+          </button>
+        </div>
       </div>
 
       {/* KPI Strip */}
@@ -289,57 +328,93 @@ export function LoanReviewPage() {
   const [generatingPdf, setGeneratingPdf] = useState(false);
   const [reason, setReason] = useState('');
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const borrowerSigImgUrl = useAuthImageUrl(borrowerSignature?.previewUrl, token);
 
-  async function loadDocsForLoan(id: string) {
-    if (!id) return;
-    setAgreementError(null);
-    try {
-      const detail = await apiFetch<{
-        verificationDocuments: StoredDocumentRecord[];
-        borrowerSignature: SignatureRecord | null;
-        signatureAuditEvents: SignatureAuditEvent[];
-        documentAuditEvents: DocumentAuditEvent[];
-      }>(`/api/loans/${id}`);
-      setVerificationDocs(detail.verificationDocuments || []);
-      setBorrowerSignature(detail.borrowerSignature || null);
-      setSignatureAuditEvents(detail.signatureAuditEvents || []);
-      setDocumentAuditEvents(detail.documentAuditEvents || []);
-    } catch {
-      setVerificationDocs([]);
-      setBorrowerSignature(null);
-      setSignatureAuditEvents([]);
-      setDocumentAuditEvents([]);
-    }
-  }
+  const loadDocsForLoan = useCallback(
+    async (id: string) => {
+      if (!id) return;
+      setAgreementError(null);
+      try {
+        const detail = await apiFetch<{
+          verificationDocuments: StoredDocumentRecord[];
+          borrowerSignature: SignatureRecord | null;
+          signatureAuditEvents: SignatureAuditEvent[];
+          documentAuditEvents: DocumentAuditEvent[];
+        }>(`/api/loans/${id}`);
+        setVerificationDocs(detail.verificationDocuments || []);
+        setBorrowerSignature(detail.borrowerSignature || null);
+        setSignatureAuditEvents(detail.signatureAuditEvents || []);
+        setDocumentAuditEvents(detail.documentAuditEvents || []);
+      } catch {
+        setVerificationDocs([]);
+        setBorrowerSignature(null);
+        setSignatureAuditEvents([]);
+        setDocumentAuditEvents([]);
+      }
+    },
+    [apiFetch]
+  );
 
-  async function refresh() {
-    const res = await apiFetch<{ loans: LoanRecord[] }>('/api/loans');
-    setLoans(res.loans);
-    const chosen =
-      (selectedLoanId && res.loans.find((l) => l.id === selectedLoanId)) ||
-      res.loans.find((l) => l.status === 'Pending') ||
-      res.loans[0];
-    const targetId = activeId || chosen?.id || '';
-    if (targetId) {
-      if (!activeId) setActiveId(targetId);
-      await loadDocsForLoan(targetId);
-    }
-  }
+  const refresh = useCallback(
+    async (silent = true) => {
+      if (!silent) setRefreshing(true);
+      try {
+        const res = await apiFetch<{ loans: LoanRecord[] }>('/api/loans');
+        setLoans(res.loans);
+        const chosen =
+          (selectedLoanId && res.loans.find((l) => l.id === selectedLoanId)) ||
+          res.loans.find((l) => l.status === 'Pending') ||
+          res.loans[0];
+        const targetId = activeId || chosen?.id || '';
+        if (targetId) {
+          if (!activeId) setActiveId(targetId);
+          await loadDocsForLoan(targetId);
+        }
+      } finally {
+        setRefreshing(false);
+      }
+    },
+    [activeId, apiFetch, loadDocsForLoan, selectedLoanId]
+  );
 
   useEffect(() => {
-    refresh()
+    refresh(false)
       .catch((err: any) => notify('error', err.message))
       .finally(() => setLoading(false));
   }, []);
 
   useEffect(() => {
+    if (selectedLoanId && selectedLoanId !== activeId) {
+      setActiveId(selectedLoanId);
+    }
+  }, [selectedLoanId]);
+
+  useEffect(() => {
     if (activeId) {
       void loadDocsForLoan(activeId);
     }
-  }, [activeId]);
+  }, [activeId, loadDocsForLoan]);
+
+  useEffect(() => {
+    const intervalId = window.setInterval(() => {
+      void refresh(true);
+    }, 8000);
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void refresh(true);
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [refresh]);
 
   const loan = loans.find((l) => l.id === activeId) || null;
 
@@ -475,18 +550,29 @@ export function LoanReviewPage() {
             Evaluate borrower ratios, verify uploaded documents, record decisions, and trigger Solidity disbursement.
           </p>
         </div>
-        <select
-          aria-label="Select loan to review"
-          value={activeId}
-          onChange={(e) => setActiveId(e.target.value)}
-          className="px-3.5 py-2 rounded-lg border border-slate-300 text-sm font-mono bg-white"
-        >
-          {loans.map((l) => (
-            <option key={l.id} value={l.id}>
-              {l.id} · {l.borrowerName} ({l.status})
-            </option>
-          ))}
-        </select>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            disabled={refreshing}
+            onClick={() => void refresh(false)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold whitespace-nowrap"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+            <span>{refreshing ? 'Syncing...' : 'Refresh'}</span>
+          </button>
+          <select
+            aria-label="Select loan to review"
+            value={activeId}
+            onChange={(e) => setActiveId(e.target.value)}
+            className="px-3.5 py-2 rounded-lg border border-slate-300 text-sm font-mono bg-white"
+          >
+            {loans.map((l) => (
+              <option key={l.id} value={l.id}>
+                {l.id} · {l.borrowerName} ({l.status})
+              </option>
+            ))}
+          </select>
+        </div>
       </div>
 
       {!loan ? (
@@ -595,7 +681,14 @@ export function LoanReviewPage() {
                           <td className="py-3 pr-3 font-semibold text-slate-900">
                             {doc.required_category || doc.doc_type}
                           </td>
-                          <td className="py-3 pr-3 font-mono text-slate-700 max-w-[130px] break-all">{doc.file_name}</td>
+                          <td className="py-3 pr-3 font-mono text-slate-700 max-w-[150px] break-all">
+                            <div>{doc.file_name}</div>
+                            {doc.ocr_text_preview && (
+                              <div className="text-[10px] text-slate-400 truncate max-w-[140px]" title={doc.ocr_text_preview}>
+                                OCR: {doc.ocr_text_preview}
+                              </div>
+                            )}
+                          </td>
                           <td className="py-3 pr-3 text-slate-800">{doc.detected_category || '—'}</td>
                           <td className="py-3 pr-3 font-mono uppercase text-slate-500">
                             {doc.mime_type.replace('application/', '').replace('image/', '')}
@@ -711,7 +804,18 @@ export function LoanReviewPage() {
                   <div className="sm:col-span-7 text-xs space-y-1 font-mono text-slate-700">
                     <div>Signature ID: {borrowerSignature.id} ({borrowerSignature.fileName})</div>
                     <div>Uploaded: {new Date(borrowerSignature.uploadedAt).toLocaleString()}</div>
-                    <div className="truncate">SHA-256: {borrowerSignature.sha256Hex}</div>
+                    <div className="truncate">Image SHA-256: {borrowerSignature.sha256Hex}</div>
+                    <div>
+                      Consent Recorded:{' '}
+                      {borrowerSignature.consentConfirmed
+                        ? `Yes (${new Date(borrowerSignature.consentTimestamp || borrowerSignature.verifiedAt).toLocaleString()})`
+                        : 'Pending explicit borrower consent'}
+                    </div>
+                    {(borrowerSignature.integritySealHex || borrowerSignature.signatureDigestHex) && (
+                      <div className="truncate text-emerald-700">
+                        Integrity Seal: {borrowerSignature.integritySealHex || borrowerSignature.signatureDigestHex}
+                      </div>
+                    )}
                     <div>Lender Execution Identity: {user?.fullName} ({user?.did.slice(0, 22)}...)</div>
                   </div>
                 </div>

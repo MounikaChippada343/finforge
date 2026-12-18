@@ -1,4 +1,4 @@
-export type UserRole = 'borrower' | 'lender' | 'admin';
+export type UserRole = 'borrower' | 'lender' | 'admin' | 'auditor';
 
 export type ProfileCompletionStatus = 'INCOMPLETE' | 'COMPLETED';
 export type IdentityVerificationStatus = 'Not Started' | 'Pending' | 'Verified' | 'Rejected';
@@ -34,6 +34,43 @@ export type PageRoute =
   | 'admin-dashboard'
   | 'repay'
   | 'profile';
+
+export type LenderAdminSection =
+  | 'overview'
+  | 'all-loans'
+  | 'pending-loans'
+  | 'approved-loans'
+  | 'rejected-loans'
+  | 'borrowers'
+  | 'ai-risk'
+  | 'documents'
+  | 'signatures'
+  | 'identity'
+  | 'agreements'
+  | 'disbursements'
+  | 'repayments'
+  | 'payment-management'
+  | 'blockchain'
+  | 'smart-contract'
+  | 'notifications'
+  | 'settings';
+
+export type AuditorSection =
+  | 'overview'
+  | 'blockchain-explorer'
+  | 'loan-transactions'
+  | 'loan-timeline'
+  | 'transaction-verification'
+  | 'tamper-detection'
+  | 'hash-verification'
+  | 'smart-contract-logs'
+  | 'disbursement-audit'
+  | 'repayment-audit'
+  | 'identity-audit'
+  | 'document-integrity'
+  | 'audit-reports'
+  | 'system-logs'
+  | 'settings';
 
 export interface VerifiableCredential {
   '@context': string[];
@@ -143,6 +180,8 @@ export interface SignatureRecord {
   status: SignatureStatus;
   consentConfirmed: boolean;
   consentTimestamp: string;
+  consentStatement?: string;
+  integritySealHex?: string;
   signatureDigestHex: string;
   uploadedAt: string;
   verifiedAt: string;
@@ -167,6 +206,8 @@ export interface WebAuthnCredentialRecord {
   aaguid: string;
   transports: string[];
   counter: number;
+  userVerified?: boolean;
+  deviceType?: string;
   createdAt: string;
   lastUsedAt: string;
   revoked: boolean;
@@ -236,10 +277,55 @@ export interface DocumentRequirementItem {
 export interface NotificationRecord {
   id: string;
   user_id: string;
+  loan_id?: string | null;
+  schedule_id?: string | null;
+  repayment_amount?: number | null;
+  due_date?: string | null;
+  notification_date?: string;
+  channel_summary?: string;
+  dedupe_key?: string | null;
   title: string;
   message: string;
   type: string;
   read: number;
+  created_at: string;
+}
+
+export interface NotificationProviderStatus {
+  emailConfigured: boolean;
+  emailProvider: 'resend' | 'smtp' | 'none';
+  emailFrom: string;
+  emailStatusMessage: string;
+  smsConfigured: boolean;
+  smsProvider: 'twilio' | 'none';
+  smsFrom: string;
+  smsStatusMessage: string;
+}
+
+export interface ChannelDispatchResult {
+  channel: 'IN_APP' | 'EMAIL' | 'SMS';
+  status: 'DELIVERED_IN_APP' | 'SENT' | 'FAILED' | 'NOT_CONFIGURED' | 'SKIPPED';
+  provider: string;
+  recipient: string;
+  messageId: string;
+  errorMessage: string;
+}
+
+export interface NotificationDeliveryLogRecord {
+  id: string;
+  notification_id: string | null;
+  user_id: string;
+  loan_id: string | null;
+  schedule_id: string | null;
+  receipt_id: string | null;
+  trigger_type: string;
+  channel: 'IN_APP' | 'EMAIL' | 'SMS';
+  recipient: string;
+  provider: string;
+  status: 'DELIVERED_IN_APP' | 'SENT' | 'FAILED' | 'NOT_CONFIGURED' | 'SKIPPED';
+  provider_message_id: string;
+  error_message: string;
+  payload_summary: string;
   created_at: string;
 }
 
@@ -314,11 +400,69 @@ export interface RepaymentRecord {
   id: string;
   loan_id: string;
   borrower_id: string;
+  borrower_name?: string;
+  borrower_email?: string;
+  borrower_did?: string;
+  schedule_id?: string | null;
   amount: number;
+  previous_balance?: number;
   remaining_balance: number;
+  payment_method?: string;
+  status?: 'SUCCESS' | 'FAILED' | 'PENDING';
+  receipt_id?: string | null;
+  receipt_number?: string | null;
   contract_tx_hash: string;
   ledger_tx_id: string;
+  verified_by?: string | null;
+  verified_at?: string | null;
   created_at: string;
+}
+
+export interface RepaymentScheduleRecord {
+  id: string;
+  loan_id: string;
+  borrower_id: string;
+  borrower_name?: string;
+  borrower_email?: string;
+  borrower_did?: string;
+  installment_number: number;
+  amount: number;
+  due_date: string;
+  reminder_date: string;
+  frequency: 'Monthly' | 'Bi-Weekly' | 'Quarterly' | 'One-Time';
+  status: 'Upcoming' | 'Pending' | 'Overdue' | 'Paid' | 'Cancelled';
+  paid_amount: number;
+  paid_at: string;
+  reminder_sent_for_due_date?: string;
+  overdue_sent_for_due_date?: string;
+  requested_amount?: number;
+  outstanding_balance?: number;
+  total_repaid?: number;
+  loan_status?: string;
+  purpose?: string;
+  loan_tenure_months?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PaymentReceiptRecord {
+  id: string;
+  receipt_number: string;
+  repayment_id: string;
+  loan_id: string;
+  borrower_id: string;
+  borrower_name: string;
+  amount_paid: number;
+  previous_balance: number;
+  remaining_balance: number;
+  payment_status: string;
+  payment_method: string;
+  contract_tx_hash: string;
+  ledger_tx_id: string;
+  sha256_hex: string;
+  ipfs_cid: string | null;
+  pdf_path: string;
+  generated_at: string;
 }
 
 export interface LedgerBlock {
@@ -337,18 +481,33 @@ export interface LedgerBlock {
 export interface ChainVerificationResult {
   valid: boolean;
   checkedBlocks: number;
+  verifiedCount?: number;
+  failedCount?: number;
   verifiedAt: string;
   headHash: string;
+  validatorAddress?: string;
   mismatches: Array<{
     blockIndex: number;
     txId: string;
     loanId: string;
     eventType: string;
-    issue: 'HASH_MISMATCH' | 'PREVIOUS_HASH_BROKEN';
+    issue: 'HASH_MISMATCH' | 'PREVIOUS_HASH_BROKEN' | 'SIGNATURE_INVALID';
     storedHash: string;
     recalculatedHash: string;
     expectedPreviousHash?: string;
     actualPreviousHash?: string;
+  }>;
+  blockStatuses?: Array<{
+    blockIndex: number;
+    txId: string;
+    loanId: string;
+    eventType: string;
+    hashValid: boolean;
+    linkValid: boolean;
+    signatureValid: boolean;
+    verified: boolean;
+    storedHash: string;
+    recalculatedHash: string;
   }>;
 }
 
@@ -368,6 +527,7 @@ export interface ContractExecutionReceipt {
   method_name?: string;
   loan_id?: string;
   caller_address?: string;
+  calldata_hex?: string;
   revert_reason?: string | null;
   gas_used?: number;
   block_number?: number;
@@ -379,9 +539,12 @@ export interface IpfsDocumentRecord {
   loan_id: string;
   file_name: string;
   doc_type: string;
+  mime_type?: string;
   size_bytes: number;
   sha256_hex: string;
   storage_mode: 'pinata' | 'local-ipfs-blockstore';
+  external_verified?: number | boolean;
+  pinata_error?: string;
   gateway_url: string;
   uploaded_by_did: string;
   created_at: string;

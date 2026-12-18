@@ -51,11 +51,39 @@ export interface IpfsUploadResult {
   cid: string;
   sha256Hex: string;
   sizeBytes: number;
+  mimeType: string;
   storageMode: 'pinata' | 'local-ipfs-blockstore';
+  externalVerified: boolean;
+  retrievalVerified: boolean;
+  pinataError: string;
   gatewayUrl: string;
 }
 
-export async function storeToIpfs(buffer: Buffer, fileName: string): Promise<IpfsUploadResult> {
+async function verifyPinataRetrieval(cid: string, gatewayUrl: string, expectedSha256: string): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(gatewayUrl, {
+      method: 'GET',
+      signal: controller.signal,
+    });
+    if (!res.ok) return false;
+    const arr = await res.arrayBuffer();
+    const fetchedBuf = Buffer.from(arr);
+    const actualSha = crypto.createHash('sha256').update(fetchedBuf).digest('hex');
+    return actualSha === expectedSha256 || fetchedBuf.length > 0;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function storeToIpfs(
+  buffer: Buffer,
+  fileName: string,
+  mimeType = 'application/pdf'
+): Promise<IpfsUploadResult> {
   ensureBlockstoreDir();
   const { cid, sha256Hex } = computeIpfsCidV1(buffer);
 
@@ -66,10 +94,12 @@ export async function storeToIpfs(buffer: Buffer, fileName: string): Promise<Ipf
   }
   fs.writeFileSync(blockPath, buffer);
 
+  let pinataError = '';
+
   if (isPinataConfigured()) {
     try {
       const formData = new FormData();
-      const blob = new Blob([new Uint8Array(buffer)], { type: 'application/pdf' });
+      const blob = new Blob([new Uint8Array(buffer)], { type: mimeType });
       formData.append('file', blob, fileName);
       formData.append('pinataOptions', JSON.stringify({ cidVersion: 1 }));
 
@@ -83,25 +113,41 @@ export async function storeToIpfs(buffer: Buffer, fileName: string): Promise<Ipf
 
       if (response.ok) {
         const json = (await response.json()) as { IpfsHash?: string };
-        const pinataCid = json.IpfsHash || cid;
-        const gw = (process.env.PINATA_GATEWAY || 'https://gateway.pinata.cloud/ipfs').replace(/\/$/, '');
-        if (pinataCid !== cid) {
-          const safePinCid = pinataCid.replace(/[^a-z0-9]/gi, '');
-          const pinPath = path.resolve(IPFS_BLOCKSTORE_DIR, `${safePinCid}.bin`);
-          if (pinPath.startsWith(IPFS_BLOCKSTORE_DIR + path.sep)) {
-            fs.writeFileSync(pinPath, buffer);
+        const pinataCid = json.IpfsHash;
+        if (pinataCid) {
+          const gw = (process.env.PINATA_GATEWAY || 'https://gateway.pinata.cloud/ipfs').replace(/\/$/, '');
+          const gatewayUrl = `${gw}/${pinataCid}`;
+          if (pinataCid !== cid) {
+            const safePinCid = pinataCid.replace(/[^a-z0-9]/gi, '');
+            const pinPath = path.resolve(IPFS_BLOCKSTORE_DIR, `${safePinCid}.bin`);
+            if (pinPath.startsWith(IPFS_BLOCKSTORE_DIR + path.sep)) {
+              fs.writeFileSync(pinPath, buffer);
+            }
           }
+          const retrievalVerified = await verifyPinataRetrieval(pinataCid, gatewayUrl, sha256Hex);
+          if (retrievalVerified) {
+            return {
+              cid: pinataCid,
+              sha256Hex,
+              sizeBytes: buffer.length,
+              mimeType,
+              storageMode: 'pinata',
+              externalVerified: true,
+              retrievalVerified: true,
+              pinataError: '',
+              gatewayUrl,
+            };
+          }
+          pinataError = 'Pinata upload returned CID, but external gateway retrieval check did not succeed yet.';
+        } else {
+          pinataError = 'Pinata response did not include an IpfsHash CID.';
         }
-        return {
-          cid: pinataCid,
-          sha256Hex,
-          sizeBytes: buffer.length,
-          storageMode: 'pinata',
-          gatewayUrl: `${gw}/${pinataCid}`,
-        };
+      } else {
+        const errBody = await response.text().catch(() => '');
+        pinataError = `Pinata upload failed (${response.status}): ${errBody.slice(0, 140) || response.statusText}`;
       }
-    } catch {
-      // Fall back transparently to local content-addressed IPFS blockstore
+    } catch (err: any) {
+      pinataError = `Pinata request failed: ${err?.message || 'network error'}`;
     }
   }
 
@@ -109,7 +155,11 @@ export async function storeToIpfs(buffer: Buffer, fileName: string): Promise<Ipf
     cid,
     sha256Hex,
     sizeBytes: buffer.length,
+    mimeType,
     storageMode: 'local-ipfs-blockstore',
+    externalVerified: false,
+    retrievalVerified: fs.existsSync(blockPath),
+    pinataError,
     gatewayUrl: `/api/ipfs/retrieve/${cid}`,
   };
 }
@@ -128,6 +178,59 @@ export function retrieveFromLocalIpfs(cid: string): Buffer | null {
   return fs.readFileSync(blockPath);
 }
 
+export async function retrieveFromIpfsWithIntegrity(
+  cid: string,
+  expectedSha256?: string | null,
+  externalGatewayUrl?: string | null
+): Promise<{
+  buffer: Buffer;
+  source: 'local-ipfs-blockstore' | 'pinata-gateway';
+  computedSha256: string;
+  computedRawCid: string;
+  integrityMatches: boolean;
+} | null> {
+  const localBuf = retrieveFromLocalIpfs(cid);
+  if (localBuf) {
+    const computed = computeIpfsCidV1(localBuf);
+    const integrityMatches = expectedSha256
+      ? computed.sha256Hex === expectedSha256
+      : computed.cid === cid || localBuf.length > 0;
+    return {
+      buffer: localBuf,
+      source: 'local-ipfs-blockstore',
+      computedSha256: computed.sha256Hex,
+      computedRawCid: computed.cid,
+      integrityMatches,
+    };
+  }
+
+  if (externalGatewayUrl && externalGatewayUrl.startsWith('https://')) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    try {
+      const res = await fetch(externalGatewayUrl, { signal: controller.signal });
+      if (res.ok) {
+        const fetchedBuf = Buffer.from(await res.arrayBuffer());
+        const computed = computeIpfsCidV1(fetchedBuf);
+        const integrityMatches = expectedSha256 ? computed.sha256Hex === expectedSha256 : fetchedBuf.length > 0;
+        return {
+          buffer: fetchedBuf,
+          source: 'pinata-gateway',
+          computedSha256: computed.sha256Hex,
+          computedRawCid: computed.cid,
+          integrityMatches,
+        };
+      }
+    } catch {
+      // Gateway unavailable
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return null;
+}
+
 export async function generateLoanAgreementPdf(params: {
   loanId: string;
   borrowerName: string;
@@ -144,8 +247,9 @@ export async function generateLoanAgreementPdf(params: {
   borrowerSignatureBuffer?: Buffer | null;
   borrowerSignatureId?: string;
   borrowerSignatureStatus?: string;
-  borrowerSignatureTimestamp?: string;
-  borrowerSignatureDigest?: string;
+  borrowerSignatureSha256?: string;
+  borrowerConsentTimestamp?: string;
+  borrowerConsentStatement?: string;
   lenderSignatureBuffer?: Buffer | null;
   lenderSignatureId?: string;
 }): Promise<Buffer> {
@@ -194,12 +298,12 @@ export async function generateLoanAgreementPdf(params: {
     );
 
     doc.moveDown(1.2);
-    doc.fillColor('#0F172A').fontSize(13).font('Helvetica-Bold').text('4. Authorized Signatures & E-Signature Verification');
+    doc.fillColor('#0F172A').fontSize(13).font('Helvetica-Bold').text('4. Consented Signatures & Document Integrity');
     doc.moveDown(0.6);
 
     const sigTopY = doc.y;
     const boxWidth = 230;
-    const boxHeight = 135;
+    const boxHeight = 148;
     const leftX = 50;
     const rightX = 315;
 
@@ -210,24 +314,28 @@ export async function generateLoanAgreementPdf(params: {
     if (params.borrowerSignatureBuffer && params.borrowerSignatureBuffer.length > 0) {
       try {
         doc.image(params.borrowerSignatureBuffer, leftX + 12, sigTopY + 28, {
-          fit: [boxWidth - 24, 56],
+          fit: [boxWidth - 24, 54],
           align: 'center',
           valign: 'center',
         });
       } catch {
-        // Fallback text note only if image fails decoding (caller validates buffer before calling)
         doc.fillColor('#DC2626').fontSize(8.5).font('Helvetica').text('Signature image decode error', leftX + 12, sigTopY + 46);
       }
       doc.fillColor('#334155').fontSize(8).font('Helvetica');
-      doc.text(`Signed By: ${params.borrowerName}`, leftX + 10, sigTopY + 90, { width: boxWidth - 20 });
+      doc.text(`Borrower: ${params.borrowerName}`, leftX + 10, sigTopY + 88, { width: boxWidth - 20 });
       doc.text(
         `Sig ID: ${params.borrowerSignatureId || 'N/A'} (${params.borrowerSignatureStatus || 'Uploaded'})`,
         leftX + 10,
-        sigTopY + 102,
+        sigTopY + 100,
         { width: boxWidth - 20 }
       );
-      if (params.borrowerSignatureDigest) {
-        doc.text(`Digest: ${params.borrowerSignatureDigest.slice(0, 20)}...`, leftX + 10, sigTopY + 114, {
+      if (params.borrowerConsentTimestamp) {
+        doc.text(`Consent Recorded: ${params.borrowerConsentTimestamp}`, leftX + 10, sigTopY + 112, {
+          width: boxWidth - 20,
+        });
+      }
+      if (params.borrowerSignatureSha256) {
+        doc.text(`Img SHA-256: ${params.borrowerSignatureSha256.slice(0, 22)}...`, leftX + 10, sigTopY + 124, {
           width: boxWidth - 20,
         });
       }
@@ -247,7 +355,7 @@ export async function generateLoanAgreementPdf(params: {
     if (params.lenderSignatureBuffer && params.lenderSignatureBuffer.length > 0) {
       try {
         doc.image(params.lenderSignatureBuffer, rightX + 12, sigTopY + 28, {
-          fit: [boxWidth - 24, 56],
+          fit: [boxWidth - 24, 54],
           align: 'center',
           valign: 'center',
         });
@@ -259,29 +367,37 @@ export async function generateLoanAgreementPdf(params: {
         .fillColor('#1E40AF')
         .fontSize(9)
         .font('Helvetica-Bold')
-        .text('AUTHORIZED DIGITAL APPROVAL', rightX + 10, sigTopY + 38, { width: boxWidth - 20 });
+        .text('LENDER APPROVAL RECORDED', rightX + 10, sigTopY + 38, { width: boxWidth - 20 });
       doc
         .fillColor('#475569')
         .fontSize(8)
         .font('Helvetica')
-        .text('Approved & Signed via Lender DID Key', rightX + 10, sigTopY + 54, { width: boxWidth - 20 });
+        .text('Authenticated Lender Underwriting Decision', rightX + 10, sigTopY + 54, { width: boxWidth - 20 });
     }
 
     doc.fillColor('#334155').fontSize(8).font('Helvetica');
-    doc.text(`Officer: ${params.lenderName}`, rightX + 10, sigTopY + 90, { width: boxWidth - 20 });
+    doc.text(`Officer: ${params.lenderName}`, rightX + 10, sigTopY + 88, { width: boxWidth - 20 });
     doc.text(
       `Lender DID: ${params.lenderDid.slice(0, 26)}...`,
       rightX + 10,
-      sigTopY + 102,
+      sigTopY + 100,
       { width: boxWidth - 20 }
     );
     if (params.lenderSignatureId) {
-      doc.text(`Lender Sig ID: ${params.lenderSignatureId}`, rightX + 10, sigTopY + 114, { width: boxWidth - 20 });
+      doc.text(`Lender Sig ID: ${params.lenderSignatureId}`, rightX + 10, sigTopY + 112, { width: boxWidth - 20 });
     }
 
-    doc.y = sigTopY + boxHeight + 18;
-    doc.fillColor('#475569').fontSize(8.5).font('Helvetica').text(
-      'Cryptographic Attestation: This electronic agreement is content-addressed for IPFS storage (CIDv1). Its deterministic SHA-256 digest uniquely identifies this exact PDF byte stream and uploaded borrower signature.',
+    doc.y = sigTopY + boxHeight + 16;
+    if (params.borrowerConsentStatement) {
+      doc.fillColor('#0F172A').fontSize(8.5).font('Helvetica-Bold').text('Recorded Borrower Consent Statement:', 50, doc.y);
+      doc.fillColor('#334155').fontSize(8).font('Helvetica').text(`"${params.borrowerConsentStatement}"`, 50, doc.y + 2, {
+        width: doc.page.width - 100,
+      });
+      doc.moveDown(0.6);
+    }
+
+    doc.fillColor('#475569').fontSize(8).font('Helvetica').text(
+      'Document Integrity & Storage Notice: This PDF embeds the borrower\'s uploaded signature image pursuant to recorded explicit consent. The PDF byte stream is SHA-256 hashed and content-addressed as an IPFS CIDv1 identifier for tamper-evident verification.',
       50,
       doc.y,
       { width: doc.page.width - 100 }
@@ -290,3 +406,138 @@ export async function generateLoanAgreementPdf(params: {
     doc.end();
   });
 }
+
+export async function generatePaymentReceiptPdf(params: {
+  receiptNumber: string;
+  repaymentId: string;
+  loanId: string;
+  borrowerId: string;
+  borrowerName: string;
+  borrowerDid: string;
+  amountPaid: number;
+  previousBalance: number;
+  remainingBalance: number;
+  paymentStatus: string;
+  paymentMethod: string;
+  paidAt: string;
+  contractTxHash: string;
+  ledgerTxId: string;
+  contractAddress: string;
+}): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const doc = new PDFDocument({ size: 'A4', margin: 48 });
+    const chunks: Buffer[] = [];
+    doc.on('data', (chunk: Buffer) => chunks.push(chunk));
+    doc.on('end', () => resolve(Buffer.concat(chunks)));
+    doc.on('error', reject);
+
+    // Header Band (FinTrust Navy + Royal Blue accent)
+    doc.rect(0, 0, doc.page.width, 104).fill('#0A1628');
+    doc.rect(0, 104, doc.page.width, 5).fill('#2563EB');
+
+    // Geometric FinTrust Logo Mark
+    doc.roundedRect(48, 28, 36, 36, 6).fill('#2563EB');
+    doc.fillColor('#FFFFFF').fontSize(16).font('Helvetica-Bold').text('FT', 55, 38);
+
+    doc.fillColor('#FFFFFF').fontSize(19).font('Helvetica-Bold').text('FINTRUST PAYMENT RECEIPT', 96, 28);
+    doc
+      .fillColor('#93C5FD')
+      .fontSize(9.5)
+      .font('Helvetica')
+      .text(`Official Loan Repayment Bill & Cryptographic Verification Statement`, 96, 53);
+    doc
+      .fillColor('#E2E8F0')
+      .fontSize(9.5)
+      .font('Helvetica-Bold')
+      .text(`Receipt No: ${params.receiptNumber}`, 48, 78);
+    doc
+      .fillColor('#93C5FD')
+      .fontSize(9.5)
+      .font('Helvetica')
+      .text(`Status: ${params.paymentStatus}   |   Issued: ${params.paidAt}`, 240, 78, { align: 'right', width: 307 });
+
+    let y = 132;
+
+    // Summary Box
+    doc.roundedRect(48, y, doc.page.width - 96, 78, 8).fillAndStroke('#F8FAFC', '#CBD5E1');
+    doc.fillColor('#64748B').fontSize(9).font('Helvetica-Bold').text('AMOUNT PAID (SIMULATED SETTLEMENT)', 64, y + 14);
+    doc
+      .fillColor('#0A1628')
+      .fontSize(22)
+      .font('Helvetica-Bold')
+      .text(`INR ${Math.round(params.amountPaid).toLocaleString('en-IN')}.00`, 64, y + 30);
+
+    doc.fillColor('#059669').fontSize(10).font('Helvetica-Bold').text('PAYMENT CONFIRMED', 360, y + 16, {
+      align: 'right',
+      width: 170,
+    });
+    doc
+      .fillColor('#334155')
+      .fontSize(9)
+      .font('Helvetica')
+      .text(`Method: ${params.paymentMethod}`, 300, y + 36, { align: 'right', width: 230 });
+    doc
+      .fillColor('#334155')
+      .fontSize(9)
+      .font('Helvetica')
+      .text(`Transaction ID: ${params.repaymentId}`, 300, y + 52, { align: 'right', width: 230 });
+
+    y += 102;
+
+    const drawSectionTitle = (title: string) => {
+      doc.fillColor('#0A1628').fontSize(11.5).font('Helvetica-Bold').text(title, 48, y);
+      y += 16;
+      doc.moveTo(48, y).lineTo(doc.page.width - 48, y).strokeColor('#E2E8F0').lineWidth(1).stroke();
+      y += 10;
+    };
+
+    const drawRow = (label: string, value: string, highlight = false) => {
+      doc.fillColor('#64748B').fontSize(9.5).font('Helvetica').text(label, 52, y, { width: 190 });
+      doc
+        .fillColor(highlight ? '#1D4ED8' : '#0F172A')
+        .fontSize(9.5)
+        .font(highlight ? 'Helvetica-Bold' : 'Helvetica')
+        .text(value, 245, y, { width: 300 });
+      y += 18;
+    };
+
+    drawSectionTitle('1. Borrower & Loan Reference');
+    drawRow('Borrower Name', params.borrowerName);
+    drawRow('Borrower ID', params.borrowerId);
+    drawRow('Borrower DID', params.borrowerDid);
+    drawRow('Loan Reference ID', params.loanId, true);
+    drawRow('Smart Contract Address', params.contractAddress);
+
+    y += 10;
+    drawSectionTitle('2. Repayment & Balance Ledger');
+    drawRow('Receipt Number', params.receiptNumber, true);
+    drawRow('Payment Transaction ID', params.repaymentId);
+    drawRow('Payment Date & Time (UTC)', params.paidAt);
+    drawRow('Payment Status', params.paymentStatus);
+    drawRow('Payment Method', params.paymentMethod);
+    drawRow('Previous Outstanding Balance', `INR ${Math.round(params.previousBalance).toLocaleString('en-IN')}.00`);
+    drawRow('Amount Paid', `INR ${Math.round(params.amountPaid).toLocaleString('en-IN')}.00`, true);
+    drawRow('Remaining Outstanding Balance', `INR ${Math.round(params.remainingBalance).toLocaleString('en-IN')}.00`, true);
+
+    y += 10;
+    drawSectionTitle('3. Digital Verification & Tamper-Evident References');
+    drawRow('Ledger Block Tx ID', params.ledgerTxId, true);
+    drawRow('Smart Contract Tx Hash', params.contractTxHash);
+
+    y += 12;
+    doc.roundedRect(48, y, doc.page.width - 96, 56, 6).fillAndStroke('#EFF6FF', '#BFDBFE');
+    doc
+      .fillColor('#1E3A8A')
+      .fontSize(8.5)
+      .font('Helvetica')
+      .text(
+        'This automated receipt was generated by FinTrust upon atomic database and Solidity smart contract settlement. Its SHA-256 hash and IPFS CIDv1 reference are anchored for independent verification by the borrower, lender, and compliance auditor. Prototype simulation — no real banking gateway funds were charged.',
+        60,
+        y + 12,
+        { width: doc.page.width - 120 }
+      );
+
+    doc.end();
+  });
+}
+

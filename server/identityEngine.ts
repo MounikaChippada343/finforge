@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { Wallet, verifyMessage } from 'ethers';
 
-export type UserRole = 'borrower' | 'lender' | 'admin';
+export type UserRole = 'borrower' | 'lender' | 'admin' | 'auditor';
 
 export interface VerifiableCredential {
   '@context': string[];

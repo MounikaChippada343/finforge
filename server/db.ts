@@ -6,7 +6,7 @@ import { createDemoIdentity, hashPassword } from './identityEngine.ts';
 import { computeBlockHash, LedgerEventType, signBlockHash } from './blockchainEngine.ts';
 import { creditRiskModel } from './mlEngine.ts';
 import { smartContractEngine } from './smartContractEngine.ts';
-import { generateLoanAgreementPdf, storeToIpfs } from './ipfsEngine.ts';
+import { generateLoanAgreementPdf, generatePaymentReceiptPdf, storeToIpfs } from './ipfsEngine.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 if (!fs.existsSync(DATA_DIR)) {
@@ -23,6 +23,11 @@ if (!fs.existsSync(USER_SIGNATURES_DIR)) {
   fs.mkdirSync(USER_SIGNATURES_DIR, { recursive: true });
 }
 
+export const PAYMENT_RECEIPTS_DIR = path.resolve(DATA_DIR, 'payment_receipts');
+if (!fs.existsSync(PAYMENT_RECEIPTS_DIR)) {
+  fs.mkdirSync(PAYMENT_RECEIPTS_DIR, { recursive: true });
+}
+
 const DB_PATH = path.resolve(DATA_DIR, 'fintrust.db');
 export const db = new DatabaseSync(DB_PATH);
 
@@ -35,7 +40,7 @@ db.exec(`
     full_name TEXT NOT NULL,
     email TEXT UNIQUE NOT NULL,
     password_hash TEXT NOT NULL,
-    role TEXT NOT NULL CHECK(role IN ('borrower', 'lender', 'admin')),
+    role TEXT NOT NULL CHECK(role IN ('borrower', 'lender', 'admin', 'auditor')),
     did TEXT UNIQUE NOT NULL,
     wallet_address TEXT NOT NULL,
     credential_json TEXT NOT NULL,
@@ -218,9 +223,16 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS notifications (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
+    loan_id TEXT DEFAULT NULL,
+    schedule_id TEXT DEFAULT NULL,
     title TEXT NOT NULL,
     message TEXT NOT NULL,
     type TEXT NOT NULL DEFAULT 'info',
+    repayment_amount REAL DEFAULT NULL,
+    due_date TEXT DEFAULT NULL,
+    notification_date TEXT NOT NULL DEFAULT '',
+    channel_summary TEXT NOT NULL DEFAULT 'In-App',
+    dedupe_key TEXT DEFAULT NULL,
     read INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     FOREIGN KEY (user_id) REFERENCES users(id)
@@ -265,16 +277,88 @@ db.exec(`
     FOREIGN KEY (borrower_id) REFERENCES users(id)
   );
 
+  CREATE TABLE IF NOT EXISTS repayment_schedules (
+    id TEXT PRIMARY KEY,
+    loan_id TEXT NOT NULL,
+    borrower_id TEXT NOT NULL,
+    installment_number INTEGER NOT NULL DEFAULT 1,
+    amount REAL NOT NULL,
+    due_date TEXT NOT NULL,
+    reminder_date TEXT NOT NULL,
+    frequency TEXT NOT NULL DEFAULT 'Monthly',
+    status TEXT NOT NULL CHECK(status IN ('Upcoming', 'Pending', 'Overdue', 'Paid', 'Cancelled')) DEFAULT 'Upcoming',
+    paid_amount REAL NOT NULL DEFAULT 0,
+    paid_at TEXT NOT NULL DEFAULT '',
+    repayment_id TEXT DEFAULT NULL,
+    reminder_sent_for_due_date TEXT NOT NULL DEFAULT '',
+    overdue_sent_for_due_date TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (loan_id) REFERENCES loans(id),
+    FOREIGN KEY (borrower_id) REFERENCES users(id)
+  );
+
   CREATE TABLE IF NOT EXISTS repayments (
     id TEXT PRIMARY KEY,
     loan_id TEXT NOT NULL,
     borrower_id TEXT NOT NULL,
+    schedule_id TEXT DEFAULT NULL,
     amount REAL NOT NULL,
+    previous_balance REAL NOT NULL DEFAULT 0,
     remaining_balance REAL NOT NULL,
+    payment_method TEXT NOT NULL DEFAULT 'Simulated UPI / FinTrust Wallet',
+    status TEXT NOT NULL DEFAULT 'SUCCESS',
+    receipt_id TEXT DEFAULT NULL,
+    receipt_number TEXT DEFAULT NULL,
+    idempotency_key TEXT UNIQUE DEFAULT NULL,
+    verified_by TEXT DEFAULT NULL,
+    verified_at TEXT DEFAULT NULL,
     contract_tx_hash TEXT NOT NULL,
     ledger_tx_id TEXT NOT NULL,
     created_at TEXT NOT NULL,
     FOREIGN KEY (loan_id) REFERENCES loans(id)
+  );
+
+  CREATE TABLE IF NOT EXISTS payment_receipts (
+    id TEXT PRIMARY KEY,
+    receipt_number TEXT UNIQUE NOT NULL,
+    repayment_id TEXT UNIQUE NOT NULL,
+    loan_id TEXT NOT NULL,
+    borrower_id TEXT NOT NULL,
+    borrower_name TEXT NOT NULL,
+    amount_paid REAL NOT NULL,
+    previous_balance REAL NOT NULL,
+    remaining_balance REAL NOT NULL,
+    payment_status TEXT NOT NULL DEFAULT 'SUCCESS',
+    payment_method TEXT NOT NULL,
+    contract_tx_hash TEXT NOT NULL,
+    ledger_tx_id TEXT NOT NULL,
+    sha256_hex TEXT NOT NULL,
+    ipfs_cid TEXT DEFAULT NULL,
+    pdf_path TEXT NOT NULL,
+    generated_at TEXT NOT NULL,
+    FOREIGN KEY (repayment_id) REFERENCES repayments(id),
+    FOREIGN KEY (loan_id) REFERENCES loans(id),
+    FOREIGN KEY (borrower_id) REFERENCES users(id)
+  );
+
+  CREATE TABLE IF NOT EXISTS notification_delivery_logs (
+    id TEXT PRIMARY KEY,
+    notification_id TEXT DEFAULT NULL,
+    user_id TEXT NOT NULL,
+    loan_id TEXT DEFAULT NULL,
+    schedule_id TEXT DEFAULT NULL,
+    receipt_id TEXT DEFAULT NULL,
+    trigger_type TEXT NOT NULL,
+    channel TEXT NOT NULL CHECK(channel IN ('IN_APP', 'EMAIL', 'SMS')),
+    recipient TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT 'none',
+    status TEXT NOT NULL CHECK(status IN ('DELIVERED_IN_APP', 'SENT', 'FAILED', 'NOT_CONFIGURED', 'SKIPPED')),
+    provider_message_id TEXT NOT NULL DEFAULT '',
+    error_message TEXT NOT NULL DEFAULT '',
+    payload_summary TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
   );
 
   CREATE TABLE IF NOT EXISTS ledger_blocks (
@@ -318,6 +402,18 @@ db.exec(`
     uploaded_by_did TEXT NOT NULL,
     created_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS auditor_audit_events (
+    id TEXT PRIMARY KEY,
+    actor_id TEXT NOT NULL,
+    actor_did TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    loan_id TEXT DEFAULT NULL,
+    target_id TEXT DEFAULT NULL,
+    status TEXT NOT NULL,
+    details_json TEXT NOT NULL,
+    timestamp TEXT NOT NULL
+  );
 `);
 
 // Safe migrations for existing databases
@@ -338,6 +434,29 @@ const alterStatements = [
   `ALTER TABLE loan_documents ADD COLUMN rejection_reason TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE loan_documents ADD COLUMN verified_at TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE loan_documents ADD COLUMN reupload_count INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE user_signatures ADD COLUMN consent_statement TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE user_signatures ADD COLUMN integrity_seal_hex TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE webauthn_credentials ADD COLUMN user_verified INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE webauthn_credentials ADD COLUMN device_type TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE ipfs_documents ADD COLUMN mime_type TEXT NOT NULL DEFAULT 'application/pdf'`,
+  `ALTER TABLE ipfs_documents ADD COLUMN external_verified INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE ipfs_documents ADD COLUMN pinata_error TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE notifications ADD COLUMN loan_id TEXT DEFAULT NULL`,
+  `ALTER TABLE notifications ADD COLUMN schedule_id TEXT DEFAULT NULL`,
+  `ALTER TABLE notifications ADD COLUMN repayment_amount REAL DEFAULT NULL`,
+  `ALTER TABLE notifications ADD COLUMN due_date TEXT DEFAULT NULL`,
+  `ALTER TABLE notifications ADD COLUMN notification_date TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE notifications ADD COLUMN channel_summary TEXT NOT NULL DEFAULT 'In-App'`,
+  `ALTER TABLE notifications ADD COLUMN dedupe_key TEXT DEFAULT NULL`,
+  `ALTER TABLE repayments ADD COLUMN schedule_id TEXT DEFAULT NULL`,
+  `ALTER TABLE repayments ADD COLUMN previous_balance REAL NOT NULL DEFAULT 0`,
+  `ALTER TABLE repayments ADD COLUMN payment_method TEXT NOT NULL DEFAULT 'Simulated UPI / FinTrust Wallet'`,
+  `ALTER TABLE repayments ADD COLUMN status TEXT NOT NULL DEFAULT 'SUCCESS'`,
+  `ALTER TABLE repayments ADD COLUMN receipt_id TEXT DEFAULT NULL`,
+  `ALTER TABLE repayments ADD COLUMN receipt_number TEXT DEFAULT NULL`,
+  `ALTER TABLE repayments ADD COLUMN idempotency_key TEXT DEFAULT NULL`,
+  `ALTER TABLE repayments ADD COLUMN verified_by TEXT DEFAULT NULL`,
+  `ALTER TABLE repayments ADD COLUMN verified_at TEXT DEFAULT NULL`,
 ];
 for (const sql of alterStatements) {
   try {
@@ -345,6 +464,56 @@ for (const sql of alterStatements) {
   } catch {
     // Column already exists
   }
+}
+
+// Upgrade existing users table CHECK constraint to allow 'auditor' if created with older schema
+try {
+  const tableDef = db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'`)
+    .get() as { sql?: string } | undefined;
+  if (tableDef?.sql && !tableDef.sql.includes(`'auditor'`)) {
+    db.exec(`
+      PRAGMA foreign_keys = OFF;
+      BEGIN TRANSACTION;
+      CREATE TABLE users_new (
+        id TEXT PRIMARY KEY,
+        full_name TEXT NOT NULL,
+        email TEXT UNIQUE NOT NULL,
+        password_hash TEXT NOT NULL,
+        role TEXT NOT NULL CHECK(role IN ('borrower', 'lender', 'admin', 'auditor')),
+        did TEXT UNIQUE NOT NULL,
+        wallet_address TEXT NOT NULL,
+        credential_json TEXT NOT NULL,
+        avatar_url TEXT NOT NULL,
+        profile_status TEXT NOT NULL DEFAULT 'INCOMPLETE',
+        identity_status TEXT NOT NULL DEFAULT 'Not Started',
+        document_status TEXT NOT NULL DEFAULT 'Documents Pending',
+        biometric_status TEXT NOT NULL DEFAULT 'Not Enabled',
+        signature_status TEXT NOT NULL DEFAULT 'Not Uploaded',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL DEFAULT ''
+      );
+      INSERT INTO users_new (
+        id, full_name, email, password_hash, role, did, wallet_address, credential_json, avatar_url,
+        profile_status, identity_status, document_status, biometric_status, signature_status, created_at, updated_at
+      )
+      SELECT
+        id, full_name, email, password_hash, role, did, wallet_address, credential_json, avatar_url,
+        profile_status, identity_status, document_status, biometric_status, signature_status, created_at, updated_at
+      FROM users;
+      DROP TABLE users;
+      ALTER TABLE users_new RENAME TO users;
+      COMMIT;
+      PRAGMA foreign_keys = ON;
+    `);
+  }
+} catch (err) {
+  try {
+    db.exec('ROLLBACK; PRAGMA foreign_keys = ON;');
+  } catch {
+    // ignore
+  }
+  console.error('Users table migration check warning:', err);
 }
 
 export interface RequiredDocSpec {
@@ -473,13 +642,61 @@ export function getRequiredDocumentsForBorrower(employmentType: string, loanPurp
   ];
 }
 
-export function createNotification(userId: string, title: string, message: string, type = 'info') {
+export function createNotification(
+  userId: string,
+  title: string,
+  message: string,
+  type = 'info',
+  meta?: {
+    loanId?: string | null;
+    scheduleId?: string | null;
+    repaymentAmount?: number | null;
+    dueDate?: string | null;
+    notificationDate?: string | null;
+    channelSummary?: string;
+    dedupeKey?: string | null;
+  }
+) {
+  if (meta?.dedupeKey) {
+    const existing = db
+      .prepare('SELECT id FROM notifications WHERE dedupe_key = ? LIMIT 1')
+      .get(meta.dedupeKey) as { id: string } | undefined;
+    if (existing) return existing.id;
+  }
   const id = `NTF-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
   const now = new Date().toISOString();
+  const notifDate = meta?.notificationDate || now.slice(0, 10);
   db.prepare(
-    `INSERT INTO notifications (id, user_id, title, message, type, read, created_at)
-     VALUES (?, ?, ?, ?, ?, 0, ?)`
-  ).run(id, userId, title, message, type, now);
+    `INSERT INTO notifications (
+      id, user_id, loan_id, schedule_id, title, message, type,
+      repayment_amount, due_date, notification_date, channel_summary, dedupe_key, read, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
+  ).run(
+    id,
+    userId,
+    meta?.loanId ?? null,
+    meta?.scheduleId ?? null,
+    title,
+    message,
+    type,
+    meta?.repaymentAmount ?? null,
+    meta?.dueDate ?? null,
+    notifDate,
+    meta?.channelSummary || 'In-App',
+    meta?.dedupeKey ?? null,
+    now
+  );
+  return id;
+}
+
+export function computeReminderDate(dueDateIso: string): string {
+  const clean = dueDateIso.trim().slice(0, 10);
+  const dt = new Date(`${clean}T00:00:00.000Z`);
+  if (Number.isNaN(dt.getTime())) {
+    throw new Error('Invalid due date format (expected YYYY-MM-DD).');
+  }
+  dt.setUTCDate(dt.getUTCDate() - 3);
+  return dt.toISOString().slice(0, 10);
 }
 
 export function recordLoginActivity(userId: string, method: string, deviceLabel: string, status = 'Success') {
@@ -528,6 +745,35 @@ export function recordBiometricAudit(params: {
     `INSERT INTO biometric_audit_events (id, user_id, credential_id, event_type, details, timestamp)
      VALUES (?, ?, ?, ?, ?, ?)`
   ).run(id, params.userId, params.credentialId || '', params.eventType, params.details, now);
+}
+
+export function recordAuditorEvent(params: {
+  actorId: string;
+  actorDid: string;
+  eventType: string;
+  loanId?: string | null;
+  targetId?: string | null;
+  status: string;
+  details: Record<string, unknown>;
+}) {
+  const id = `AUD-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO auditor_audit_events (
+      id, actor_id, actor_did, event_type, loan_id, target_id, status, details_json, timestamp
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    id,
+    params.actorId,
+    params.actorDid,
+    params.eventType,
+    params.loanId ?? null,
+    params.targetId ?? null,
+    params.status,
+    JSON.stringify(params.details),
+    now
+  );
+  return { id, timestamp: now };
 }
 
 export async function appendLedgerBlock(params: {
@@ -619,8 +865,48 @@ export async function initializeDatabaseSeed() {
   if (userCountRow.cnt > 0) {
     db.prepare(
       `UPDATE users SET profile_status = 'COMPLETED', identity_status = 'Verified', document_status = 'All Required Documents Submitted'
-       WHERE id IN ('USR-LENDER-01', 'USR-ADMIN-01', 'USR-BORROWER-01') AND profile_status = 'INCOMPLETE'`
+       WHERE id IN ('USR-LENDER-01', 'USR-LENDER-02', 'USR-ADMIN-01', 'USR-AUDITOR-01', 'USR-BORROWER-01') AND profile_status = 'INCOMPLETE'`
     ).run();
+    // Migrate existing seeded compliance auditor to 'auditor' role
+    db.prepare(
+      `UPDATE users SET role = 'auditor', updated_at = ? WHERE email = 'arvind.auditor@fintrust.demo' AND role != 'auditor'`
+    ).run(new Date().toISOString());
+
+    // Ensure Arjun Mehta (Institutional Lender/Admin) is seeded in existing databases
+    const arjunExists = db.prepare('SELECT id FROM users WHERE email = ?').get('arjun.lender@fintrust.demo');
+    if (!arjunExists) {
+      const now = new Date().toISOString();
+      const arjunIdentity = await createDemoIdentity({
+        fullName: 'Arjun Mehta',
+        email: 'arjun.lender@fintrust.demo',
+        role: 'lender',
+      });
+      db.prepare(
+        `INSERT INTO users (
+          id, full_name, email, password_hash, role, did, wallet_address, credential_json, avatar_url,
+          profile_status, identity_status, document_status, biometric_status, signature_status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMPLETED', 'Verified', 'All Required Documents Submitted', 'Not Enabled', 'Not Uploaded', ?, ?)`
+      ).run(
+        'USR-LENDER-02',
+        'Arjun Mehta',
+        'arjun.lender@fintrust.demo',
+        hashPassword('Lender@2026'),
+        'lender',
+        arjunIdentity.did,
+        arjunIdentity.walletAddress,
+        JSON.stringify(arjunIdentity.credential),
+        '/src/assets/images/avatar_lender_exec_1797571710132.jpg',
+        now,
+        now
+      );
+      await appendLedgerBlock({
+        loanId: 'IDENTITY-REGISTRY',
+        eventType: 'LENDER_REGISTERED',
+        actorDid: arjunIdentity.did,
+        payload: { fullName: 'Arjun Mehta', role: 'lender', walletAddress: arjunIdentity.walletAddress },
+      });
+    }
+    await ensureSeededScheduleAndReceipt();
     return;
   }
 
@@ -637,7 +923,7 @@ export async function initializeDatabaseSeed() {
     },
   });
 
-  // Seed Institutional Lender (Meera Nair)
+  // Seed Institutional Lender / Admin (Meera Nair)
   const lenderId = 'USR-LENDER-01';
   const lenderIdentity = await createDemoIdentity({
     fullName: 'Meera Nair',
@@ -670,12 +956,12 @@ export async function initializeDatabaseSeed() {
     payload: { fullName: 'Meera Nair', role: 'lender', walletAddress: lenderIdentity.walletAddress },
   });
 
-  // Seed Admin / Compliance Auditor (Arvind Kulkarni)
-  const adminId = 'USR-ADMIN-01';
-  const adminIdentity = await createDemoIdentity({
-    fullName: 'Arvind Kulkarni',
-    email: 'arvind.auditor@fintrust.demo',
-    role: 'admin',
+  // Seed Institutional Lender / Admin (Arjun Mehta)
+  const arjunId = 'USR-LENDER-02';
+  const arjunIdentity = await createDemoIdentity({
+    fullName: 'Arjun Mehta',
+    email: 'arjun.lender@fintrust.demo',
+    role: 'lender',
   });
   db.prepare(
     `INSERT INTO users (
@@ -683,18 +969,58 @@ export async function initializeDatabaseSeed() {
       profile_status, identity_status, document_status, biometric_status, signature_status, created_at, updated_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMPLETED', 'Verified', 'All Required Documents Submitted', 'Not Enabled', 'Not Uploaded', ?, ?)`
   ).run(
-    adminId,
+    arjunId,
+    'Arjun Mehta',
+    'arjun.lender@fintrust.demo',
+    hashPassword('Lender@2026'),
+    'lender',
+    arjunIdentity.did,
+    arjunIdentity.walletAddress,
+    JSON.stringify(arjunIdentity.credential),
+    '/src/assets/images/avatar_lender_exec_1797571710132.jpg',
+    now,
+    now
+  );
+
+  await appendLedgerBlock({
+    loanId: 'IDENTITY-REGISTRY',
+    eventType: 'LENDER_REGISTERED',
+    actorDid: arjunIdentity.did,
+    payload: { fullName: 'Arjun Mehta', role: 'lender', walletAddress: arjunIdentity.walletAddress },
+  });
+
+  // Seed Independent Compliance Auditor (Arvind Kulkarni)
+  const auditorId = 'USR-AUDITOR-01';
+  const auditorIdentity = await createDemoIdentity({
+    fullName: 'Arvind Kulkarni',
+    email: 'arvind.auditor@fintrust.demo',
+    role: 'auditor',
+  });
+  db.prepare(
+    `INSERT INTO users (
+      id, full_name, email, password_hash, role, did, wallet_address, credential_json, avatar_url,
+      profile_status, identity_status, document_status, biometric_status, signature_status, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMPLETED', 'Verified', 'All Required Documents Submitted', 'Not Enabled', 'Not Uploaded', ?, ?)`
+  ).run(
+    auditorId,
     'Arvind Kulkarni',
     'arvind.auditor@fintrust.demo',
     hashPassword('Auditor@2026'),
-    'admin',
-    adminIdentity.did,
-    adminIdentity.walletAddress,
-    JSON.stringify(adminIdentity.credential),
+    'auditor',
+    auditorIdentity.did,
+    auditorIdentity.walletAddress,
+    JSON.stringify(auditorIdentity.credential),
     '/src/assets/images/avatar_auditor_admin_1797571711851.jpg',
     now,
     now
   );
+
+  await appendLedgerBlock({
+    loanId: 'IDENTITY-REGISTRY',
+    eventType: 'AUDITOR_REGISTERED',
+    actorDid: auditorIdentity.did,
+    payload: { fullName: 'Arvind Kulkarni', role: 'auditor', walletAddress: auditorIdentity.walletAddress },
+  });
 
   // Seed Sample Borrower (Ananya Verma)
   const sampleBorrowerId = 'USR-BORROWER-01';
@@ -924,7 +1250,142 @@ export async function initializeDatabaseSeed() {
   });
 
   db.prepare(
-    `INSERT INTO repayments (id, loan_id, borrower_id, amount, remaining_balance, contract_tx_hash, ledger_tx_id, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run('REP-1001', sampleLoanId, sampleBorrowerId, 8000, 40000, repReceipt.txHash, repBlock.txId, now);
+    `INSERT INTO repayments (
+      id, loan_id, borrower_id, amount, previous_balance, remaining_balance,
+      payment_method, status, contract_tx_hash, ledger_tx_id, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'SUCCESS', ?, ?, ?)`
+  ).run(
+    'REP-1001',
+    sampleLoanId,
+    sampleBorrowerId,
+    8000,
+    48000,
+    40000,
+    'Simulated NetBanking',
+    repReceipt.txHash,
+    repBlock.txId,
+    now
+  );
+
+  await ensureSeededScheduleAndReceipt();
+}
+
+async function ensureSeededScheduleAndReceipt() {
+  const sampleLoan = db.prepare(`SELECT * FROM loans WHERE id = 'LN-2026-1001'`).get() as any;
+  if (!sampleLoan) return;
+
+  // Backfill previous_balance on REP-1001 if needed and generate PDF receipt if missing
+  const repRow = db.prepare(`SELECT * FROM repayments WHERE id = 'REP-1001'`).get() as any;
+  if (repRow) {
+    if (!repRow.previous_balance) {
+      db.prepare(`UPDATE repayments SET previous_balance = 48000, status = 'SUCCESS' WHERE id = 'REP-1001'`).run();
+    }
+    const existingRcpt = db.prepare(`SELECT id FROM payment_receipts WHERE repayment_id = 'REP-1001'`).get();
+    if (!existingRcpt) {
+      const rcptId = 'RCPT-ID-1001';
+      const rcptNumber = 'RCPT-2026-1001';
+      const pdfBuffer = await generatePaymentReceiptPdf({
+        receiptNumber: rcptNumber,
+        repaymentId: repRow.id,
+        loanId: sampleLoan.id,
+        borrowerId: sampleLoan.borrower_id,
+        borrowerName: sampleLoan.borrower_name,
+        borrowerDid: sampleLoan.borrower_did,
+        amountPaid: Number(repRow.amount),
+        previousBalance: 48000,
+        remainingBalance: Number(repRow.remaining_balance),
+        paymentStatus: 'SUCCESS',
+        paymentMethod: repRow.payment_method || 'Simulated NetBanking',
+        paidAt: repRow.created_at,
+        contractTxHash: repRow.contract_tx_hash,
+        ledgerTxId: repRow.ledger_tx_id,
+        contractAddress: sampleLoan.contract_address,
+      });
+      const pdfPath = path.resolve(PAYMENT_RECEIPTS_DIR, `${rcptNumber}.pdf`);
+      if (pdfPath.startsWith(PAYMENT_RECEIPTS_DIR + path.sep)) {
+        fs.writeFileSync(pdfPath, pdfBuffer);
+      }
+      const ipfsRes = await storeToIpfs(pdfBuffer, `${rcptNumber}.pdf`, 'application/pdf');
+      db.prepare(
+        `INSERT INTO payment_receipts (
+          id, receipt_number, repayment_id, loan_id, borrower_id, borrower_name,
+          amount_paid, previous_balance, remaining_balance, payment_status, payment_method,
+          contract_tx_hash, ledger_tx_id, sha256_hex, ipfs_cid, pdf_path, generated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'SUCCESS', ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        rcptId,
+        rcptNumber,
+        repRow.id,
+        sampleLoan.id,
+        sampleLoan.borrower_id,
+        sampleLoan.borrower_name,
+        Number(repRow.amount),
+        48000,
+        Number(repRow.remaining_balance),
+        repRow.payment_method || 'Simulated NetBanking',
+        repRow.contract_tx_hash,
+        repRow.ledger_tx_id,
+        ipfsRes.sha256Hex,
+        ipfsRes.cid,
+        pdfPath,
+        repRow.created_at
+      );
+      db.prepare(`UPDATE repayments SET receipt_id = ?, receipt_number = ? WHERE id = 'REP-1001'`).run(
+        rcptId,
+        rcptNumber
+      );
+      db.prepare(
+        `INSERT INTO ipfs_documents (
+          id, cid, loan_id, file_name, doc_type, mime_type, size_bytes, sha256_hex, storage_mode, external_verified, pinata_error, gateway_url, uploaded_by_did, created_at
+        ) VALUES (?, ?, ?, ?, ?, 'application/pdf', ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        `DOC-${crypto.randomUUID().slice(0, 8).toUpperCase()}`,
+        ipfsRes.cid,
+        sampleLoan.id,
+        `${rcptNumber}.pdf`,
+        'Payment Receipt PDF',
+        ipfsRes.sizeBytes,
+        ipfsRes.sha256Hex,
+        ipfsRes.storageMode,
+        ipfsRes.externalVerified ? 1 : 0,
+        ipfsRes.pinataError || '',
+        ipfsRes.gatewayUrl,
+        sampleLoan.borrower_did,
+        repRow.created_at
+      );
+    }
+  }
+
+  const existingSchedule = db
+    .prepare(`SELECT id FROM repayment_schedules WHERE loan_id = 'LN-2026-1001' LIMIT 1`)
+    .get();
+  if (!existingSchedule && sampleLoan.status === 'Disbursed' && Number(sampleLoan.outstanding_balance) > 0) {
+    const due = new Date();
+    due.setUTCDate(due.getUTCDate() + 14);
+    const dueDate = due.toISOString().slice(0, 10);
+    const reminderDate = computeReminderDate(dueDate);
+    const now = new Date().toISOString();
+    let emi = 4256;
+    try {
+      const parsed = JSON.parse(sampleLoan.risk_prediction_json || '{}');
+      if (Number(parsed.proposedEmi) > 0) emi = Math.min(Math.round(parsed.proposedEmi), Number(sampleLoan.outstanding_balance));
+    } catch {
+      // keep default
+    }
+    db.prepare(
+      `INSERT INTO repayment_schedules (
+        id, loan_id, borrower_id, installment_number, amount, due_date, reminder_date,
+        frequency, status, paid_amount, paid_at, created_by, created_at, updated_at
+      ) VALUES (?, ?, ?, 2, ?, ?, ?, 'Monthly', 'Upcoming', 0, '', 'USR-LENDER-01', ?, ?)`
+    ).run(
+      'SCH-1002',
+      sampleLoan.id,
+      sampleLoan.borrower_id,
+      emi,
+      dueDate,
+      reminderDate,
+      now,
+      now
+    );
+  }
 }

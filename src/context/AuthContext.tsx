@@ -35,15 +35,40 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+const BORROWER_ALLOWED_ROUTES: PageRoute[] = [
+  'landing',
+  'welcome-onboarding',
+  'profile-wizard',
+  'identity-kyc',
+  'borrower-dashboard',
+  'loan-apply',
+  'ai-risk',
+  'blockchain',
+  'smart-contract',
+  'ipfs',
+  'repay',
+  'profile',
+];
+
+const LENDER_ADMIN_ALLOWED_ROUTES: PageRoute[] = ['landing', 'lender-dashboard', 'lender-review', 'admin-dashboard'];
+const AUDITOR_ALLOWED_ROUTES: PageRoute[] = ['landing', 'admin-dashboard'];
+
 export function defaultRouteForRole(role: UserRole, profileStatus?: string): PageRoute {
+  if (role === 'auditor') return 'admin-dashboard';
+  if (role === 'lender' || role === 'admin') return 'lender-dashboard';
   if (profileStatus === 'INCOMPLETE') return 'welcome-onboarding';
-  if (role === 'lender') return 'lender-dashboard';
-  if (role === 'admin') return 'admin-dashboard';
   return 'borrower-dashboard';
 }
 
+function isRouteAllowedForRole(route: PageRoute, role: UserRole): boolean {
+  if (role === 'auditor') return AUDITOR_ALLOWED_ROUTES.includes(route);
+  if (role === 'lender' || role === 'admin') return LENDER_ADMIN_ALLOWED_ROUTES.includes(route);
+  return BORROWER_ALLOWED_ROUTES.includes(route);
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  // Store JWT exclusively in React memory (never localStorage/sessionStorage)
+  // Store JWT exclusively in React memory (never localStorage/sessionStorage);
+  // HTTP-only cookie restores the session across page refreshes via /api/auth/me.
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -52,10 +77,38 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   useEffect(() => {
+    let active = true;
+
     const unsubscribe = onAuthStateChanged(firebaseAuth, () => {
-      setAuthReady(true);
+      // Listener kept for Google Auth SDK lifecycle
     });
-    return () => unsubscribe();
+
+    (async () => {
+      try {
+        const res = await fetch('/api/auth/me', {
+          method: 'GET',
+          credentials: 'include',
+        });
+        if (!active) return;
+        if (res.ok) {
+          const data = (await res.json()) as { user: UserProfile; token?: string };
+          if (data?.user) {
+            setUser(data.user);
+            if (data.token) setToken(data.token);
+            setActiveRoute(defaultRouteForRole(data.user.role, data.user.profileStatus));
+          }
+        }
+      } catch {
+        // No active cookie session; remain on landing/public route
+      } finally {
+        if (active) setAuthReady(true);
+      }
+    })();
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, []);
 
   const dismissToast = useCallback((id: string) => {
@@ -70,19 +123,32 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }, 5500);
   }, []);
 
-  const navigate = useCallback((route: PageRoute, loanId?: string | null) => {
-    if (loanId !== undefined) {
-      setSelectedLoanId(loanId);
-    }
-    setActiveRoute(route);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  }, []);
+  const navigate = useCallback(
+    (route: PageRoute, loanId?: string | null) => {
+      if (loanId !== undefined) {
+        setSelectedLoanId(loanId);
+      }
+      if (user && !['landing', 'login', 'register'].includes(route)) {
+        if (!isRouteAllowedForRole(route, user.role)) {
+          setActiveRoute(defaultRouteForRole(user.role, user.profileStatus));
+          return;
+        }
+      }
+      setActiveRoute(route);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    },
+    [user]
+  );
 
   const setSession = useCallback(
     (newToken: string, newUser: UserProfile, explicitRoute?: PageRoute) => {
       setToken(newToken);
       setUser(newUser);
-      setActiveRoute(explicitRoute || defaultRouteForRole(newUser.role, newUser.profileStatus));
+      const targetRoute =
+        explicitRoute && isRouteAllowedForRole(explicitRoute, newUser.role)
+          ? explicitRoute
+          : defaultRouteForRole(newUser.role, newUser.profileStatus);
+      setActiveRoute(targetRoute);
       void syncUserAccountToFirestore({
         uid: newUser.id,
         fullName: newUser.fullName,
@@ -131,7 +197,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         headers.set('Authorization', `Bearer ${token}`);
       }
 
-      const res = await fetch(url, { ...options, headers });
+      const res = await fetch(url, { ...options, headers, credentials: 'include' });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(data.error || `Request failed with status ${res.status}`);
@@ -142,15 +208,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const refreshUser = useCallback(async (): Promise<UserProfile | null> => {
-    if (!token) return null;
     try {
-      const data = await apiFetch<{ user: UserProfile }>('/api/auth/me');
+      const data = await apiFetch<{ user: UserProfile; token?: string }>('/api/auth/me');
       setUser(data.user);
+      if (data.token) setToken(data.token);
       return data.user;
     } catch {
       return null;
     }
-  }, [token, apiFetch]);
+  }, [apiFetch]);
 
   const loginWithGoogle = useCallback(
     async (role: UserRole = 'borrower') => {
@@ -158,6 +224,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const idToken = await result.user.getIdToken();
       const res = await fetch('/api/auth/firebase-exchange', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ idToken, role }),
       });
@@ -168,7 +235,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setSession(data.token, data.user);
       notify(
         'success',
-        data.user.profileStatus === 'INCOMPLETE'
+        data.user.role === 'borrower' && data.user.profileStatus === 'INCOMPLETE'
           ? `Signed in as ${data.user.fullName}. Please complete your profile to unlock lending.`
           : `Welcome back, ${data.user.fullName}.`
       );
@@ -177,10 +244,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logout = useCallback(async () => {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
+    } catch {
+      // Ignore network logout cleanup failures
+    }
     setToken(null);
     setUser(null);
     setSelectedLoanId(null);
     setActiveRoute('landing');
+    if (window.location.hash) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
     try {
       if (firebaseAuth.currentUser) {
         await firebaseSignOut(firebaseAuth);

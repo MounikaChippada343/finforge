@@ -457,6 +457,7 @@ export function IpfsDocumentsPage() {
   const [loans, setLoans] = useState<LoanRecord[]>([]);
   const [docs, setDocs] = useState<IpfsDocumentRecord[]>([]);
   const [storageMode, setStorageMode] = useState<string>('local-ipfs-blockstore');
+  const [pinataConfigured, setPinataConfigured] = useState<boolean>(false);
   const [targetLoanId, setTargetLoanId] = useState('');
   const [cidQuery, setCidQuery] = useState('');
   const [inspectResult, setInspectResult] = useState<any>(null);
@@ -466,11 +467,12 @@ export function IpfsDocumentsPage() {
   async function refresh() {
     const [loanRes, docRes] = await Promise.all([
       apiFetch<{ loans: LoanRecord[] }>('/api/loans'),
-      apiFetch<{ documents: IpfsDocumentRecord[]; storageMode: string }>('/api/ipfs/documents'),
+      apiFetch<{ documents: IpfsDocumentRecord[]; storageMode: string; pinataConfigured?: boolean }>('/api/ipfs/documents'),
     ]);
     setLoans(loanRes.loans);
     setDocs(docRes.documents);
     setStorageMode(docRes.storageMode);
+    setPinataConfigured(Boolean(docRes.pinataConfigured));
     if (!targetLoanId && loanRes.loans.length > 0) {
       setTargetLoanId(selectedLoanId || loanRes.loans[0].id);
     }
@@ -500,7 +502,19 @@ export function IpfsDocumentsPage() {
         notify('error', msg);
         return;
       }
-      notify('success', `Generated signed PDF and anchored to IPFS CID: ${res.document.cid}`);
+      if (res.externalVerified) {
+        notify('success', `Generated signed PDF and verified external Pinata IPFS CID: ${res.document.cid}`);
+      } else if (res.pinataError) {
+        notify(
+          'info',
+          `PDF saved to local content-addressed store (CID: ${res.document.cid}). Pinata upload/retrieval check failed: ${res.pinataError}`
+        );
+      } else {
+        notify(
+          'success',
+          `Generated signed PDF in local content-addressed blockstore (CIDv1: ${res.document.cid}).`
+        );
+      }
       setCidQuery(res.document.cid);
       await refresh();
     } catch (err: any) {
@@ -526,11 +540,24 @@ export function IpfsDocumentsPage() {
         reader.onerror = reject;
         reader.readAsDataURL(file);
       });
-      const res = await apiFetch<{ document: IpfsDocumentRecord }>('/api/ipfs/upload', {
+      const res = await apiFetch<{
+        document: IpfsDocumentRecord;
+        externalVerified?: boolean;
+        pinataError?: string;
+      }>('/api/ipfs/upload', {
         method: 'POST',
         body: JSON.stringify({ loanId: targetLoanId, fileName: file.name, base64Data }),
       });
-      notify('success', `Uploaded ${file.name} to IPFS. CID: ${res.document.cid}`);
+      if (res.externalVerified) {
+        notify('success', `Uploaded ${file.name} and verified external Pinata CID: ${res.document.cid}`);
+      } else if (res.pinataError) {
+        notify(
+          'info',
+          `Saved ${file.name} locally (CID: ${res.document.cid}). External Pinata unverified: ${res.pinataError}`
+        );
+      } else {
+        notify('success', `Stored ${file.name} in local content-addressed blockstore (CID: ${res.document.cid})`);
+      }
       setCidQuery(res.document.cid);
       await refresh();
     } catch (err: any) {
@@ -545,9 +572,13 @@ export function IpfsDocumentsPage() {
     e.preventDefault();
     if (!cidQuery.trim()) return;
     try {
-      const res = await apiFetch(`/api/ipfs/inspect/${cidQuery.trim()}`);
+      const res = await apiFetch<any>(`/api/ipfs/inspect/${cidQuery.trim()}`);
       setInspectResult(res);
-      notify('success', `Verified CID ${cidQuery.trim()} in IPFS storage.`);
+      if (res.integrityMatches) {
+        notify('success', `Verified CID ${cidQuery.trim()} (${res.verifiedBytes} bytes, SHA-256 & CIDv1 matched).`);
+      } else {
+        notify('error', `CID ${cidQuery.trim()} retrieved but failed byte integrity verification.`);
+      }
     } catch (err: any) {
       setInspectResult(null);
       notify('error', err.message);
@@ -576,23 +607,41 @@ export function IpfsDocumentsPage() {
 
   return (
     <div className="space-y-6">
-      <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="flex items-start gap-3">
-          <HardDrive className="w-6 h-6 text-blue-600 shrink-0 mt-0.5" />
-          <div>
-            <h2 className="font-display text-xl font-bold text-slate-900">
-              IPFS Content-Addressed Document Storage
-            </h2>
-            <p className="text-xs text-slate-500 mt-1">
-              Active Environment:{' '}
-              <span className="font-mono font-semibold text-slate-800">
-                {storageMode === 'pinata'
-                  ? 'Pinata IPFS Pinning Network'
-                  : 'Local Content-Addressed IPFS Blockstore (Real SHA-256 CIDv1)'}
-              </span>
-            </p>
+      <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <HardDrive className="w-6 h-6 text-blue-600 shrink-0 mt-0.5" />
+            <div>
+              <h2 className="font-display text-xl font-bold text-slate-900">
+                IPFS Content-Addressed Document Storage
+              </h2>
+              <p className="text-xs text-slate-500 mt-1">
+                Active Environment:{' '}
+                <span className="font-mono font-semibold text-slate-800">
+                  {pinataConfigured && storageMode === 'pinata'
+                    ? 'External Decentralized IPFS (Pinata Network — Upload + Gateway Retrieval Verified)'
+                    : 'Local Content-Addressed IPFS Blockstore (SHA-256 + Raw Multihash CIDv1; Non-External Fallback)'}
+                </span>
+              </p>
+            </div>
           </div>
+          <span
+            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold whitespace-nowrap self-start ${
+              pinataConfigured
+                ? 'bg-emerald-50 border border-emerald-200 text-emerald-800'
+                : 'bg-amber-50 border border-amber-200 text-amber-800'
+            }`}
+          >
+            {pinataConfigured ? 'Pinata JWT Active' : 'Local Blockstore Only (PINATA_JWT Unset)'}
+          </span>
         </div>
+        {!pinataConfigured && (
+          <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-2.5">
+            External Pinata decentralized pinning is disabled until <code className="font-mono font-semibold">PINATA_JWT</code>{' '}
+            is configured on the server. CIDs below are authentic content-addressed SHA-256 CIDv1 digests stored and
+            verified in FinTrust&apos;s local blockstore rather than external IPFS nodes.
+          </p>
+        )}
       </div>
 
       <div className="grid lg:grid-cols-12 gap-6">
@@ -676,11 +725,44 @@ export function IpfsDocumentsPage() {
           </form>
 
           {inspectResult && (
-            <div className="p-4 rounded-lg bg-emerald-50 border border-emerald-200 text-xs space-y-1.5">
-              <div className="font-bold text-emerald-900">
-                CID Verified · {inspectResult.verifiedBytes.toLocaleString()} bytes retrieved
+            <div
+              className={`p-4 rounded-lg border text-xs space-y-1.5 ${
+                inspectResult.integrityMatches
+                  ? 'bg-emerald-50 border-emerald-200'
+                  : 'bg-red-50 border-red-200'
+              }`}
+            >
+              <div
+                className={`font-bold ${
+                  inspectResult.integrityMatches ? 'text-emerald-900' : 'text-red-900'
+                }`}
+              >
+                {inspectResult.integrityMatches
+                  ? `CID & Byte Integrity Verified · ${inspectResult.verifiedBytes.toLocaleString()} bytes`
+                  : 'Integrity Check Failed'}
               </div>
-              <div className="font-mono text-emerald-800 break-all">{inspectResult.cid}</div>
+              <div className="font-mono text-slate-800 break-all">CID: {inspectResult.cid}</div>
+              {inspectResult.computedSha256 && (
+                <div className="font-mono text-[11px] text-slate-700 break-all">
+                  Recomputed SHA-256: {inspectResult.computedSha256}
+                </div>
+              )}
+              {inspectResult.computedRawCid && (
+                <div className="font-mono text-[11px] text-slate-700 break-all">
+                  Recomputed CIDv1: {inspectResult.computedRawCid}
+                </div>
+              )}
+              <div className="font-mono text-[11px] text-slate-700">
+                Retrieval Source:{' '}
+                <span className="font-semibold">
+                  {inspectResult.retrievalSource === 'pinata-gateway'
+                    ? 'External Pinata IPFS Gateway'
+                    : inspectResult.retrievalSource === 'local-blockstore'
+                      ? 'Local Content-Addressed Blockstore'
+                      : inspectResult.retrievalSource}
+                </span>{' '}
+                · External Pinata Verified: {inspectResult.externalVerified ? 'Yes' : 'No (Local Only)'}
+              </div>
               <button
                 type="button"
                 onClick={() =>
@@ -709,32 +791,50 @@ export function IpfsDocumentsPage() {
                 <th className="pb-3 font-medium">Document</th>
                 <th className="pb-3 font-medium">IPFS CIDv1</th>
                 <th className="pb-3 font-medium">Storage</th>
+                <th className="pb-3 font-medium">External Pinning</th>
                 <th className="pb-3 font-medium text-right">Size</th>
                 <th className="pb-3 font-medium text-right">Download</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {docs.map((doc) => (
-                <tr key={doc.id}>
-                  <td className="py-3 font-mono font-semibold text-slate-900">{doc.loan_id}</td>
-                  <td className="py-3 font-medium text-slate-800">{doc.file_name}</td>
-                  <td className="py-3 font-mono text-blue-700 break-all max-w-[280px]">{doc.cid}</td>
-                  <td className="py-3 font-mono text-slate-600">{doc.storage_mode}</td>
-                  <td className="py-3 text-right font-mono tabular-nums text-slate-600">
-                    {(doc.size_bytes / 1024).toFixed(1)} KB
-                  </td>
-                  <td className="py-3 text-right">
-                    <button
-                      type="button"
-                      onClick={() => downloadByCid(doc.cid, doc.file_name)}
-                      className="inline-flex items-center gap-1 text-blue-600 hover:underline font-semibold"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>PDF</span>
-                    </button>
-                  </td>
-                </tr>
-              ))}
+              {docs.map((doc) => {
+                const isExt = Boolean(doc.external_verified);
+                return (
+                  <tr key={doc.id}>
+                    <td className="py-3 font-mono font-semibold text-slate-900">{doc.loan_id}</td>
+                    <td className="py-3 font-medium text-slate-800">{doc.file_name}</td>
+                    <td className="py-3 font-mono text-blue-700 break-all max-w-[260px]">{doc.cid}</td>
+                    <td className="py-3 font-mono text-slate-600">{doc.storage_mode}</td>
+                    <td className="py-3">
+                      {isExt ? (
+                        <span className="font-semibold text-emerald-700">Pinata Verified</span>
+                      ) : (
+                        <div>
+                          <span className="font-semibold text-amber-700">Local Only</span>
+                          {doc.pinata_error ? (
+                            <p className="text-[10px] text-red-600 max-w-[180px] truncate" title={doc.pinata_error}>
+                              {doc.pinata_error}
+                            </p>
+                          ) : null}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-3 text-right font-mono tabular-nums text-slate-600">
+                      {(doc.size_bytes / 1024).toFixed(1)} KB
+                    </td>
+                    <td className="py-3 text-right">
+                      <button
+                        type="button"
+                        onClick={() => downloadByCid(doc.cid, doc.file_name)}
+                        className="inline-flex items-center gap-1 text-blue-600 hover:underline font-semibold"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>PDF</span>
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

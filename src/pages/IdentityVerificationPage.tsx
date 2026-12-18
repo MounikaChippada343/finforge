@@ -62,6 +62,8 @@ export function IdentityVerificationPage() {
 
   // Real WebAuthn / Biometric & Backup Passcode MFA
   const [webAuthnSupported, setWebAuthnSupported] = useState<boolean | null>(null);
+  const [platformCapable, setPlatformCapable] = useState<boolean | null>(null);
+  const [capabilityHint, setCapabilityHint] = useState<string>('Checking device authenticator support...');
   const [biometricBusy, setBiometricBusy] = useState(false);
   const [biometricConsent, setBiometricConsent] = useState(false);
   const [deviceLabel, setDeviceLabel] = useState('');
@@ -113,15 +115,32 @@ export function IdentityVerificationPage() {
       .finally(() => setLoading(false));
 
     async function probeWebAuthn() {
-      if (typeof window !== 'undefined' && 'PublicKeyCredential' in window && navigator.credentials) {
-        try {
-          const avail = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
-          setWebAuthnSupported(avail);
-        } catch {
-          setWebAuthnSupported(false);
-        }
-      } else {
-        setWebAuthnSupported(false);
+      const hasApi = typeof window !== 'undefined' && 'PublicKeyCredential' in window && Boolean(navigator.credentials);
+      setWebAuthnSupported(hasApi);
+      if (!hasApi) {
+        setPlatformCapable(false);
+        setCapabilityHint('WebAuthn unavailable in this browser; use the 6-digit Backup MFA PIN.');
+        return;
+      }
+      try {
+        const avail = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+        setPlatformCapable(avail);
+        const ua = navigator.userAgent || '';
+        const modalHint = /Mac|iPhone|iPad/i.test(ua)
+          ? 'Touch ID / Face ID / Device Passcode'
+          : /Windows/i.test(ua)
+            ? 'Windows Hello (Fingerprint / Face / PIN)'
+            : /Android/i.test(ua)
+              ? 'Android Fingerprint / Biometrics / Screen Lock'
+              : 'Device Fingerprint, Face, or PIN';
+        setCapabilityHint(
+          avail
+            ? `Supported: ${modalHint} (User Verification Enforced)`
+            : 'Platform biometric authenticator unavailable or blocked by iframe; external security keys or 6-digit Backup PIN supported.'
+        );
+      } catch {
+        setPlatformCapable(false);
+        setCapabilityHint('Platform authenticator check blocked (iframe policy); use external key or 6-digit Backup PIN.');
       }
     }
     void probeWebAuthn();
@@ -310,7 +329,10 @@ export function IdentityVerificationPage() {
       setChallenge(ch.challenge);
       const confirmed = await apiFetch<{ identity: IdentityVerificationRecord; identityStatus: string }>(
         '/api/kyc/sign-confirm',
-        { method: 'POST' }
+        {
+          method: 'POST',
+          body: JSON.stringify({ consentAccepted: true }),
+        }
       );
       setIdentity(confirmed.identity);
       await refreshUser();
@@ -318,11 +340,11 @@ export function IdentityVerificationPage() {
       notify(
         'success',
         confirmed.identityStatus === 'Verified'
-          ? 'Digital signature verified — Demo KYC status is now Verified!'
-          : 'Digital signature confirmed. Complete demo references and verified document upload to finalize KYC.'
+          ? 'DID challenge confirmed and attestation recorded — Demo KYC status is now Verified!'
+          : 'DID challenge confirmed. Complete demo references and verified document upload to finalize KYC.'
       );
     } catch (err: any) {
-      notify('error', err.message || 'Digital signature confirmation failed.');
+      notify('error', err.message || 'DID challenge confirmation failed.');
     } finally {
       setSigningChallenge(false);
     }
@@ -357,7 +379,13 @@ export function IdentityVerificationPage() {
       }
 
       const serialized = serializeRegistrationCredential(credential);
-      await apiFetch('/api/webauthn/register/verify', {
+      const regRes = await apiFetch<{
+        verified: boolean;
+        credentialId: string;
+        userVerified?: boolean;
+        verificationMode?: string;
+        deviceType?: string;
+      }>('/api/webauthn/register/verify', {
         method: 'POST',
         body: JSON.stringify({
           challengeId: optRes.challengeId,
@@ -367,11 +395,15 @@ export function IdentityVerificationPage() {
         }),
       });
 
+      if (!regRes?.verified) {
+        throw new Error('Backend cryptographic registration verification failed.');
+      }
+
       setDeviceLabel('');
       await refreshUser();
       await loadKyc();
-      const successMsg =
-        'FIDO2 / WebAuthn biometric passkey registered and verified cryptographically (only public key stored).';
+      const modeLabel = regRes.verificationMode || (regRes.userVerified ? 'Biometric / Device PIN (UV)' : 'Device Presence');
+      const successMsg = `FIDO2 / WebAuthn passkey cryptographically verified on backend (${modeLabel}; only public key stored).`;
       setBiometricNotice({ type: 'success', text: successMsg });
       notify('success', successMsg);
     } catch (err: any) {
@@ -409,7 +441,12 @@ export function IdentityVerificationPage() {
         throw new Error('Biometric verification prompt was cancelled.');
       }
 
-      const verifyRes = await apiFetch<{ verified: boolean; verifiedAt: string }>('/api/webauthn/auth/verify', {
+      const verifyRes = await apiFetch<{
+        verified: boolean;
+        verifiedAt: string;
+        userVerified?: boolean;
+        verificationMode?: string;
+      }>('/api/webauthn/auth/verify', {
         method: 'POST',
         body: JSON.stringify({
           challengeId: optRes.challengeId,
@@ -417,8 +454,14 @@ export function IdentityVerificationPage() {
         }),
       });
 
+      if (!verifyRes?.verified) {
+        throw new Error('Backend passkey challenge signature verification failed.');
+      }
+
       await loadKyc();
-      const msg = `Biometric passkey challenge verified at ${new Date(verifyRes.verifiedAt).toLocaleTimeString()}!`;
+      const modeLabel =
+        verifyRes.verificationMode || (verifyRes.userVerified ? 'Biometric / Device PIN (UV)' : 'Device Presence');
+      const msg = `Backend verified passkey signature via ${modeLabel} at ${new Date(verifyRes.verifiedAt).toLocaleTimeString()}!`;
       setBiometricNotice({ type: 'success', text: msg });
       notify('success', msg);
     } catch (err: any) {
@@ -658,10 +701,10 @@ export function IdentityVerificationPage() {
         {/* C. DID Challenge Confirmation */}
         <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 flex flex-col justify-between space-y-4">
           <div className="space-y-4">
-            <h3 className="font-display text-base font-bold text-slate-900">C. DID Challenge Signing</h3>
+            <h3 className="font-display text-base font-bold text-slate-900">C. DID Challenge Confirmation</h3>
             <p className="text-xs text-slate-600 leading-relaxed">
-              Sign a fresh server-issued verification challenge to bind your FinTrust DID and ECDSA credential to this
-              Demo KYC session.
+              Confirm a fresh server-issued nonce challenge to bind your FinTrust DID and KYC attestation digest to this
+              Demo KYC session. (Note: Use your uploaded handwritten signature below for loan PDFs.)
             </p>
 
             <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-2 text-xs">
@@ -680,7 +723,7 @@ export function IdentityVerificationPage() {
                     identity?.digitalSignatureVerified ? 'text-emerald-700' : 'text-amber-700'
                   }`}
                 >
-                  {identity?.digitalSignatureVerified ? 'Signed & Verified' : 'Awaiting Signature'}
+                  {identity?.digitalSignatureVerified ? 'Challenge Confirmed' : 'Awaiting Confirmation'}
                 </span>
               </div>
               {identity?.credentialTimestamp && (
@@ -693,7 +736,7 @@ export function IdentityVerificationPage() {
               )}
               {(challenge || identity?.signatureHex) && (
                 <div className="pt-1 border-t border-slate-200">
-                  <span className="text-slate-500">Challenge / Signature Proof:</span>
+                  <span className="text-slate-500">Challenge Attestation Digest:</span>
                   <p className="font-mono text-[11px] text-blue-700 break-all mt-0.5">
                     {identity?.signatureHex || challenge}
                   </p>
@@ -711,10 +754,10 @@ export function IdentityVerificationPage() {
             <KeyRound className="w-4 h-4" />
             <span>
               {signingChallenge
-                ? 'Signing Challenge...'
+                ? 'Confirming Challenge...'
                 : identity?.digitalSignatureVerified
-                  ? 'Re-Sign Identity Challenge'
-                  : 'Sign Verification Challenge'}
+                  ? 'Refresh Challenge Confirmation'
+                  : 'Confirm Verification Challenge'}
             </span>
           </button>
         </div>
@@ -864,12 +907,8 @@ export function IdentityVerificationPage() {
         <div className="grid sm:grid-cols-2 gap-4 text-xs">
           <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200">
             <span className="text-slate-500">Device Capability</span>
-            <p className="font-semibold text-slate-900 mt-1">
-              {webAuthnSupported === null
-                ? 'Checking device WebAuthn support...'
-                : webAuthnSupported
-                  ? 'Platform Biometric Authenticator Supported'
-                  : 'Hardware Passkey Unavailable or Blocked by Iframe (Use Backup MFA Passcode)'}
+            <p className={`font-semibold mt-1 ${platformCapable ? 'text-emerald-800' : 'text-slate-900'}`}>
+              {webAuthnSupported === null ? 'Checking device WebAuthn support...' : capabilityHint}
             </p>
           </div>
           <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200">
@@ -1006,6 +1045,7 @@ export function IdentityVerificationPage() {
                 <tr className="border-b border-slate-200 text-slate-500">
                   <th className="pb-2 font-medium">Device Passkey</th>
                   <th className="pb-2 font-medium">RP ID</th>
+                  <th className="pb-2 font-medium">Verification Mode</th>
                   <th className="pb-2 font-medium">Sign Counter</th>
                   <th className="pb-2 font-medium">Last Verified</th>
                   <th className="pb-2 font-medium">State</th>
@@ -1015,8 +1055,16 @@ export function IdentityVerificationPage() {
               <tbody className="divide-y divide-slate-100">
                 {passkeys.map((pk) => (
                   <tr key={pk.id}>
-                    <td className="py-2.5 font-semibold text-slate-900">{pk.deviceLabel}</td>
+                    <td className="py-2.5 font-semibold text-slate-900">
+                      <div>{pk.deviceLabel}</div>
+                      {pk.deviceType && (
+                        <div className="text-[10px] font-mono text-slate-400">{pk.deviceType}</div>
+                      )}
+                    </td>
                     <td className="py-2.5 font-mono text-slate-600">{pk.rpId}</td>
+                    <td className="py-2.5 font-mono text-slate-700">
+                      {pk.userVerified ? 'Biometric / PIN (UV)' : 'Presence Verified'}
+                    </td>
                     <td className="py-2.5 font-mono text-slate-700">{pk.counter}</td>
                     <td className="py-2.5 font-mono text-slate-500">
                       {pk.lastUsedAt ? new Date(pk.lastUsedAt).toLocaleString() : 'Never'}

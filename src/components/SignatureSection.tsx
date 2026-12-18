@@ -139,7 +139,7 @@ export function SignatureSection({ compact = false, onStatusChanged }: Signature
 
       notify(
         'success',
-        'Signature uploaded (Status: Uploaded). Confirm explicit e-signature consent below to cryptographically verify.'
+        'Signature image saved (Status: Uploaded). Confirm explicit signer consent below to verify image integrity.'
       );
     } catch (err: any) {
       notify('error', err.message || 'Signature upload failed.');
@@ -229,7 +229,7 @@ export function SignatureSection({ compact = false, onStatusChanged }: Signature
 
   async function handleVerifySignature() {
     if (!consentChecked) {
-      notify('error', 'Check the explicit consent box first to cryptographically verify your signature.');
+      notify('error', 'Check the explicit signer consent box first to record your signature authorization.');
       return;
     }
     setVerifying(true);
@@ -264,7 +264,7 @@ export function SignatureSection({ compact = false, onStatusChanged }: Signature
         });
       }
 
-      notify('success', 'Cryptographic e-signature verified and recorded on the blockchain ledger.');
+      notify('success', 'Signer consent and SHA-256 signature image integrity seal recorded on the ledger.');
     } catch (err: any) {
       notify('error', err.message || 'Signature verification failed.');
     } finally {
@@ -317,7 +317,7 @@ export function SignatureSection({ compact = false, onStatusChanged }: Signature
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
               Required before generating approved loan confirmation PDFs. FinTrust embeds your actual uploaded signature
-              and records cryptographic integrity verification—never a blank or random signature.
+              image and records explicit consent plus SHA-256 integrity hashes—never a blank or generated signature.
             </p>
           </div>
         </div>
@@ -425,11 +425,12 @@ export function SignatureSection({ compact = false, onStatusChanged }: Signature
                 {new Date(signature.uploadedAt).toLocaleString()}
               </div>
               <div className="truncate">
-                <span className="text-slate-500">SHA-256:</span> {signature.sha256Hex}
+                <span className="text-slate-500">Image SHA-256:</span> {signature.sha256Hex}
               </div>
-              {signature.signatureDigestHex && (
+              {(signature.integritySealHex || signature.signatureDigestHex) && (
                 <div className="truncate text-emerald-700">
-                  <span className="text-slate-500">E-Sign Digest:</span> {signature.signatureDigestHex}
+                  <span className="text-slate-500">Consent Integrity Seal:</span>{' '}
+                  {signature.integritySealHex || signature.signatureDigestHex}
                 </div>
               )}
             </div>
@@ -457,7 +458,7 @@ export function SignatureSection({ compact = false, onStatusChanged }: Signature
         </div>
       </div>
 
-      {/* Explicit Consent Cryptographic Verification */}
+      {/* Explicit Signer Consent & SHA-256 Image Integrity */}
       {signature && signature.status !== 'Verified' && (
         <div className="p-4 rounded-xl border border-amber-200 bg-amber-50/50 space-y-3">
           <label className="flex items-start gap-2.5 text-xs text-slate-800 cursor-pointer">
@@ -468,9 +469,9 @@ export function SignatureSection({ compact = false, onStatusChanged }: Signature
               className="mt-0.5 w-4 h-4 text-blue-600 rounded border-slate-300"
             />
             <span>
-              <strong>Explicit Signer Consent:</strong> Uploading an image alone does not verify a legal e-signature. I
-              confirm that this signature image is authentic, belongs to my FinTrust identity ({user?.did}), and I
-              authorize its SHA-256 cryptographic digest to sign approved loan confirmation agreements.
+              <strong>Explicit Signer Consent:</strong> Uploading an image alone does not verify signer intent. I confirm
+              that this uploaded signature image belongs to me ({user?.did}) and I explicitly consent to embedding it and
+              its SHA-256 integrity hash into approved FinTrust loan confirmation PDFs.
             </span>
           </label>
           <button
@@ -480,7 +481,7 @@ export function SignatureSection({ compact = false, onStatusChanged }: Signature
             className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold"
           >
             <ShieldCheck className="w-4 h-4" />
-            <span>{verifying ? 'Verifying E-Signature Integrity...' : 'Verify Cryptographic E-Signature'}</span>
+            <span>{verifying ? 'Recording Consent & Integrity Seal...' : 'Confirm Signer Consent & Integrity Seal'}</span>
           </button>
         </div>
       )}
@@ -489,8 +490,8 @@ export function SignatureSection({ compact = false, onStatusChanged }: Signature
         <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center gap-2">
           <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
           <span>
-            E-Signature Verified on {new Date(signature.verifiedAt).toLocaleString()} with explicit signer consent and
-            SHA-256 integrity seal.
+            Signature consent confirmed and SHA-256 image integrity verified on{' '}
+            {new Date(signature.verifiedAt).toLocaleString()}.
           </span>
         </div>
       )}
